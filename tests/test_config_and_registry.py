@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib.util
+import os
+
 import pytest
 
 from arc_ops import __version__
@@ -13,7 +16,17 @@ from arc_ops.levels.l0_idempotency.store import (
     SqliteIdempotencyStore,
     UnsafeIdempotencyStore,
 )
-from arc_ops.registry import LEVELS, build, build_l0_store, built_levels, spec_for
+from arc_ops.levels.l1_retry_budgets import RetryPolicy
+from arc_ops.levels.l1_retry_budgets.budget import NoBudget, TokenBucketBudget
+from arc_ops.registry import (
+    BUILDERS,
+    LEVELS,
+    build,
+    build_l0_store,
+    build_l1_policy,
+    built_levels,
+    spec_for,
+)
 
 
 def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
@@ -22,9 +35,26 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_one_level_is_built_today():
-    assert [s.index for s in built_levels()] == [0]
+def test_exactly_two_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1]
     assert spec_for(0).title == "Idempotency"
+    assert spec_for(1).title == "Retry budgets"
+
+
+def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
+    """Otherwise `python tools/make_placeholders.py` deletes a finished level."""
+    path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "tools", "make_placeholders.py")
+    spec = importlib.util.spec_from_file_location("make_placeholders", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.BUILT == frozenset(s.index for s in built_levels()), (
+        "tools/make_placeholders.py BUILT and the registry disagree, so the "
+        "generator would stub out a shipped level"
+    )
+    # and the table still documents all eight non-zero levels
+    assert [row[0] for row in module.TABLE] == list(range(1, 9))
 
 
 def test_every_level_declares_a_control_and_a_teaser():
@@ -101,7 +131,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [1, 2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("index", [2, 3, 4, 5, 6, 7, 8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -119,10 +149,89 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 8 and out.count("[built]") == 1
+    assert out.count("[planned]") == 7 and out.count("[built]") == 2
     assert cli_main(["config"]) == 0
-    assert "MemoryIdempotencyStore" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "MemoryIdempotencyStore" in out
+    assert "token_bucket" in out
+    assert "110.0" in out and "400.0" in out
 
 
 def test_the_package_declares_a_version():
     assert __version__.count(".") == 2
+
+
+# --------------------------------------------------------------------- L1 wiring
+def _l1(use="token_bucket", **settings):
+    base = {"budget_ratio": 0.1, "jitter": "full"}
+    base.update(settings)
+    return build_l1_policy({"l1_retry_budgets": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l1_policy():
+    policy = build(1, load(DEFAULT_PATH))
+    assert isinstance(policy, RetryPolicy)
+    assert policy.use == "token_bucket"
+    assert policy.max_retries == 3
+    assert policy.budget_ratio == 0.1
+    assert policy.backoff.jitter == "full"
+
+
+def test_the_budget_ratio_has_no_default_anywhere_in_the_stack():
+    with pytest.raises(KeyError):
+        build_l1_policy({"l1_retry_budgets": {"use": "token_bucket",
+                                              "settings": {"jitter": "full"}}})
+
+
+def test_the_jitter_mode_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l1_policy({"l1_retry_budgets": {"use": "token_bucket",
+                                              "settings": {"budget_ratio": 0.1}}})
+
+
+def test_no_jitter_is_a_legal_answer_but_has_to_be_chosen_out_loud():
+    assert _l1(jitter="none").backoff.jitter == "none"
+    with pytest.raises(KeyError):
+        _l1(jitter="sprinkles")
+
+
+def test_the_config_can_select_the_amplification_control():
+    assert isinstance(_l1(use="none").budget, NoBudget)
+    assert isinstance(_l1().budget, TokenBucketBudget)
+
+
+def test_an_unknown_l1_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l1(use="hystrix")
+
+
+def test_the_circuit_breaker_option_requires_its_threshold():
+    with pytest.raises(KeyError):
+        _l1(use="circuit_breaker")
+    policy = _l1(use="circuit_breaker", failure_threshold=5, cooldown_ticks=7)
+    assert policy.breaker is not None
+    assert (policy.breaker.failure_threshold, policy.breaker.cooldown) == (5, 7)
+
+
+def test_the_policy_reports_the_two_ceilings_the_level_is_about():
+    policy = _l1(max_retries=3)
+    assert policy.fleet_ceiling(100.0) == pytest.approx(110.0)
+    assert _l1(use="none", max_retries=3).fleet_ceiling(100.0) == 400.0
+
+
+def test_a_negative_per_call_limit_is_refused():
+    with pytest.raises(ValueError):
+        _l1(max_retries=-1)
+
+
+def test_every_built_level_has_a_builder_and_no_unbuilt_one_does():
+    assert set(BUILDERS) == {s.index for s in built_levels()}
+    for spec in LEVELS:
+        if not spec.built:
+            assert spec.index not in BUILDERS
+
+
+def test_the_l1_policy_serialises_for_the_cli():
+    d = _l1().as_dict()
+    for key in ("use", "max_retries", "backoff", "jitter", "budget", "budget_ratio"):
+        assert key in d

@@ -1,7 +1,13 @@
-"""Generate the L1-L8 placeholder packages from one table.
+"""Generate the placeholder packages for the levels that are not built yet.
 
 Run once per level shape change:  python tools/make_placeholders.py
 Keeping them generated means nine level modules cannot drift apart by hand.
+
+A level that has SHIPPED is listed in :data:`BUILT` and is never overwritten --
+this script would otherwise happily replace a finished level with a stub that
+raises, which is the single worst thing a code generator in this repo could do.
+``tests/test_config_and_registry.py`` asserts that :data:`BUILT` and the registry
+agree, so the two cannot drift either.
 """
 
 from __future__ import annotations
@@ -11,6 +17,9 @@ import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LEVELS_DIR = os.path.join(HERE, "..", "src", "arc_ops", "levels")
+
+#: Levels that are implemented. Refuse to generate over these.
+BUILT = frozenset({0, 1})
 
 # index, slug, title, question, teaser, control, options, default
 TABLE = [
@@ -143,6 +152,9 @@ __all__ = ["SPEC", "build"]
 def main() -> int:
     for index, slug, title, question, teaser, control, options, default in TABLE:
         pkg = os.path.join(LEVELS_DIR, "l%d_%s" % (index, slug))
+        if index in BUILT:
+            print("skipped", pkg, "-- L%d is built" % index)
+            continue
         os.makedirs(pkg, exist_ok=True)
         body = TEMPLATE.format(
             index=index,

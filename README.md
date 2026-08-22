@@ -17,8 +17,9 @@ Python, **standard library only**. No paid API, no service to sign up for, no
 
 ```bash
 git clone https://github.com/dev48v/arc-ops && cd arc-ops
-python -m arc_ops.levels.l0_idempotency.demo   # every number below, recomputed
-python -m pytest -q                            # 113 tests, no network, no model
+python -m arc_ops.levels.l0_idempotency.demo   # every L0 number below, recomputed
+python -m arc_ops.levels.l1_retry_budgets.demo # every L1 number below, recomputed
+python -m pytest -q                            # 238 tests, no network, no model
 ```
 
 ---
@@ -28,7 +29,7 @@ python -m pytest -q                            # 113 tests, no network, no model
 | L | Level | The question | Status |
 |---|---|---|---|
 | **0** | **Idempotency** | If a tool call is retried, does the effect happen twice? | ✅ **built** |
-| 1 | Retry budgets | When a dependency is failing, do my retries make it worse? | planned |
+| **1** | **Retry budgets** | When a dependency is failing, do my retries make it worse? | ✅ **built** |
 | 2 | Cost caps | Can a run be stopped mid-flight, or do I only find out on the invoice? | planned |
 | 3 | Approval gates | What must never fire without a human, and where is that enforced? | planned |
 | 4 | Determinism & replay | Can I re-run this transcript and get the same decisions? | planned |
@@ -43,8 +44,9 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store it names
+arc-ops config     # parse config.yaml, build the L0 store and the L1 policy it names
 arc-ops l0         # run every L0 measurement
+arc-ops l1         # run every L1 measurement
 ```
 
 ---
@@ -154,6 +156,178 @@ That disagreement *is* the parameter.
 
 ---
 
+## L1 — Retry budgets
+
+Retries that ride out an outage instead of amplifying it. One sentence: **a retry
+limit that is per-call does not bound anything the dependency feels.**
+`max_retries=3` multiplies by a client count nobody chose, and the product is the
+offered load during exactly the minute the dependency cannot serve it. Everything
+below is measured by `python -m arc_ops.levels.l1_retry_budgets.demo`.
+
+### 1. Naive retries turn a ten-tick dip into a thirty-nine-tick outage
+
+A dependency serving 120 requests/tick drops to 40 for ten ticks, under a steady
+100 intents/tick. The dip *by itself* can only fail 600 requests. Four fleets,
+identical traffic, and an identical `max_retries=3` in the first three:
+
+| config | ampl | peak | × normal | failures | after the cause cleared | damage × | recovery lag |
+|---|---|---|---|---|---|---|---|
+| **no_budget (control)** | 1.76 | **289** | 2.89 | **4,543** | **2,989** | **7.57×** | **+29 ticks** |
+| no_budget, no jitter | 1.47 | 260 | 2.60 | 2,840 | 1,800 | 4.73× | +20 ticks |
+| budget, ratio 0.1 | 1.02 | 137 | 1.37 | **730** | **0** | 1.22× | **+0** |
+| budget + breaker | 0.84 | 131 | 1.31 | 1,224 | 201 | 2.04× | +2 ticks |
+
+The amplification factor is the *least* interesting column. The one that matters
+is **2,443**: requests that first arrived *after* the dependency was already
+healthy and were failed anyway. Those requests had nothing to do with the
+incident. That is the difference between a dip and an outage, and it is what
+metastable failure means — the system stays down after the cause is gone,
+sustained entirely by its own recovery attempts.
+
+**The honest half, which points the other way.** The control permanently loses
+**0** intents; the budget permanently drops **594** of the 600 the dip doomed. The
+unbudgeted fleet *does* eventually rescue everything it set out to rescue — by
+inflicting roughly 3,800 extra failures on traffic that was never involved. A
+budget does not make the incident smaller. It decides who pays for it.
+
+### 2. A budget is not a count
+
+Identical `max_retries=3` in every row. The per-call limit is not what separates
+them:
+
+| limit | fleet ceiling at 100 req/tick | retries allowed during a *total* outage (1,000 calls) |
+|---|---|---|
+| no budget (control) | **400** = 4.00× normal | **3,000** |
+| `max_retries=3` only | **400** = 4.00× normal | **3,000** |
+| budget ratio 0.1 | **110** = 1.10× normal | **10** |
+| budget ratio 0.25 | 125 = 1.25× normal | 25 |
+
+Retries are funded by successes: each success mints `ratio` tokens and each retry
+spends one. So during a **total** outage there are no successes, the bucket drains
+to its floor, and retries stop *by construction* — 10 instead of 3,000, a factor
+of 300. A retry count cannot do this. With nothing succeeding at all it still
+permits three retries per call, forever.
+
+Sweeping the per-call limit shows what it actually is:
+
+| `max_retries` | no budget: lost / recovery lag | with a budget: lost / recovery lag |
+|---|---|---|
+| 0 | 600 / +0 | 600 / +0 |
+| 1 | 425 / **+8** | 594 / +0 |
+| 2 | 105 / **+24** | 594 / +0 |
+| 3 | 0 / **+29** | 594 / +0 |
+| 5 | 0 / **+29** | 594 / +0 |
+| 8 | 0 / **+29** | 594 / +0 |
+
+Without a budget the setting **saturates at 3** — turning it up to 5 or 8 changes
+nothing at all, and turning it *down* only helps by losing requests. With a budget
+it stops mattering entirely. A knob that only works by dropping traffic and then
+stops responding is not a safety control.
+
+### 3. Jitter is load-bearing; exponential backoff alone is not enough
+
+200 clients fail at the same instant, because whatever broke broke for all of them
+at once. Where do their retries land?
+
+| schedule | peak slot | slots used | spread | fully synchronised rounds | overflow past 60 spare |
+|---|---|---|---|---|---|
+| fixed | **200** | 3 | 9 | **3 of 3** | 420 |
+| exponential, no jitter | **200** | 3 | 25 | **3 of 3** | 420 |
+| exponential + equal jitter | 100 | 20 | 25 | 0 | 80 |
+| exponential + full jitter | 78 | 26 | 26 | 0 | 23 |
+| decorrelated jitter | **33** | 80 | 94 | 0 | **0** |
+
+Fixed and exponential have the **same peak**. A deterministic delay applied to a
+synchronised population produces a synchronised population: exponential backoff
+spreads retries across *rounds*, and the axis the dependency feels is *clients*.
+Jitter is the only thing in the table that touches the second axis.
+
+A result that went the other way from expected: against 60 spare capacity, **full
+jitter is still not enough** — a peak of 78 against 60 re-fails 23 requests. Only
+decorrelated jitter, where each client walks from its own last delay rather than
+from the attempt number, gets absorbed.
+
+### 4. A circuit breaker changes the failure mode; it does not remove one
+
+Four phases: healthy (2% errors), partially degraded (30% errors, one shard of
+three), fully down, then healed with nothing telling the breaker.
+
+| threshold | false trips while healthy | trips while 30% broken | answers thrown away | load saved while down | detect | recover |
+|---|---|---|---|---|---|---|
+| 2 | **0** | 9 | **114** | 152 | +0 | +3 |
+| 3 | **0** | 5 | **63** | 152 | +0 | +0 |
+| 5 | **0** | 0 | 0 | 150 | +1 | +0 |
+| 10 | **0** | 0 | 0 | 145 | +2 | +2 |
+| 20 | **0** | 0 | 0 | 135 | +4 | +4 |
+
+The false-trip worry turns out to be largely misplaced: a consecutive-failure
+breaker trips **zero** times against a healthy dependency at 2%, and it takes a
+**10%** background error rate before a threshold-3 breaker trips at all. The real
+cost is *partial* failure. A breaker has one lever and it is all-or-nothing, so a
+dependency that is 30% broken has 100% of its traffic shed — and the 114 answers a
+threshold-2 breaker threw away were answers that *existed*. They are counted, not
+estimated: the ground-truth outcome is drawn for every request, including the ones
+the breaker refused to send.
+
+Recovery is the half-open probe and nothing else. Being open is precisely the state
+in which a breaker learns nothing, so the lag is a property of the cooldown:
+
+```
+t11  down     open   sent=False shed     -> open
+t12  healthy  open   sent=False shed     -> open      # already fixed. nobody knows.
+t13  healthy  open   sent=False shed     -> open
+t14  healthy  open   sent=True  success  -> closed    # the probe, and only the probe
+```
+
+### 5. Retry only what is retryable — and the door L1 shares with L0
+
+Three classes, and only one of them is a retry question. **Retryable** (503, 429,
+502, 504, reset): try again. **Non-retryable** (400, 401, 403, 404, 409, 422): the
+request is wrong, so every attempt after the first is waste *by construction*.
+**Ambiguous** (timeout, lost acknowledgement): the client cannot tell whether the
+effect landed — which is not an L1 question at all. It is L0 arriving through the
+L1 door, and retrying is safe if and only if the call carries an idempotency key.
+
+Twelve failed calls: five retryable, four non-retryable, and three ambiguous whose
+effects *did* commit. The measurement imports L0 real `Ledger`, `GuardedHandler`
+and `charge_without_key`, and runs the **same** policy through both:
+
+| policy | L0 key | attempts | wasted | recovered | duplicates | overcharge |
+|---|---|---|---|---|---|---|
+| `retry_everything` (control) | no | 32 | **12** | 5 | **3** | **29,200¢** |
+| `retry_retryable_only` | no | 17 | 0 | 5 | 0 | 0 |
+| `retry_retryable_or_idempotent` | no | 18 | 0 | 5 | **1** | **7,700¢** |
+| `retry_everything` | **yes** | 32 | **12** | 5 | 0 | 0 |
+| `retry_retryable_or_idempotent` | **yes** | 18 | 0 | 5 | 0 | 0 |
+
+All three policies rescue **exactly the same five calls**. They do not differ in
+what they fix; they differ in what they break. And the two-by-two has the same
+shape as L0 own key-versus-compare-and-set table:
+
+| | wasted attempts | duplicate effects |
+|---|---|---|
+| neither | 12 | 3 (29,200¢) |
+| L1 classifier only | 0 | **1 (7,700¢)** |
+| L0 key only | **12** | 0 |
+| both | 0 | 0 |
+
+Neither mechanism covers the other failure. A retry classifier does nothing about
+a duplicate effect; an idempotency key does nothing about four attempts at a 400.
+
+There is a third cost the safe-looking policy pays instead. `retry_retryable_only`
+never retries an ambiguous call, so it produces zero duplicates and leaves **3**
+calls where the client never learns whether the effect landed. Safe is not the same
+as correct.
+
+### 6. Two settings with no default anywhere
+
+`budget_ratio` and `jitter` are both required by `build()` and have no default
+anywhere in the stack — the same rule as L0 `window_seconds`. `jitter: none` is a
+legal and measured answer; it just has to be chosen out loud. `arc-ops config`
+prints the live policy and both ceilings side by side.
+
+---
+
 ## Repo layout
 
 ```
@@ -172,8 +346,17 @@ src/arc_ops/
       delivery.py                    deterministic at-least-once delivery
       race.py                        two workers, one key, forced interleaving
       demo.py                        every measurement, printed
-    l1_retry_budgets/ ... l8_incident_response/    placeholders that raise
-tests/                               113 tests, no network, no model
+    l1_retry_budgets/
+      rng.py                         one seeded LCG, shared with the browser port
+      backoff.py                     fixed | exponential | equal | full | decorrelated
+      budget.py                      token bucket, count-only, NoBudget (control)
+      breaker.py                     the state machine and both halves of its trade
+      storm.py                       the tick-by-tick metastable simulation
+      classify.py                    retryable | non-retryable | ambiguous, and L0
+      demo.py                        every measurement, printed
+    l2_cost_caps/ ... l8_incident_response/       placeholders that raise
+tools/make_placeholders.py           refuses to overwrite a level that is built
+tests/                               238 tests, no network, no model
 ```
 
 ## Honest scope
@@ -183,7 +366,14 @@ production-ready. The stores are an in-memory dict and a single sqlite file;
 a real deployment needs the same claim against Postgres or Redis with the
 timeouts, connection handling and observability that implies. The delivery
 simulator is deterministic on purpose — it models lost acknowledgements, not a
-real broker. What *is* real: the key derivation, the canonical form, the atomic
-claim, the window arithmetic and every number on this page.
+real broker.
+
+The L1 storm is a discrete-tick queue simulation and not a network: no propagation
+delay, no connection pools, no partial responses, FIFO against a fixed per-tick
+capacity. Numbers out of it are exact and reproducible, and they are *not*
+forecasts for your service. What *is* real and portable: the ceiling arithmetic,
+the fact that a success-funded budget self-extinguishes during a total outage, the
+histogram showing that exponential backoff leaves a synchronised fleet
+synchronised, and the two-by-two with L0.
 
 MIT © Devanshu Biswas.

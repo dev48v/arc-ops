@@ -13,6 +13,7 @@ from typing import Any, Mapping
 from .levels import LevelNotBuilt, LevelSpec
 from .levels.l0_idempotency.store import STORES
 from .levels.l1_retry_budgets import SPEC as L1
+from .levels.l1_retry_budgets import build as _build_l1
 from .levels.l2_cost_caps import SPEC as L2
 from .levels.l3_approval_gates import SPEC as L3
 from .levels.l4_determinism import SPEC as L4
@@ -21,6 +22,9 @@ from .levels.l6_audit_trails import SPEC as L6
 from .levels.l7_queues import SPEC as L7
 from .levels.l8_incident_response import SPEC as L8
 
+#: L0 spec lives here rather than in its package because ``registry`` is what
+#: the CLI and the config reader import; the eight planned levels keep theirs
+#: next to the placeholder so ``tools/make_placeholders.py`` owns one file each.
 L0 = LevelSpec(
     index=0,
     slug="idempotency",
@@ -71,9 +75,25 @@ def build_l0_store(config: Mapping[str, Any]) -> Any:
     return STORES[use](float(window), **kwargs)
 
 
+def build_l1_policy(config: Mapping[str, Any]) -> Any:
+    """Turn the ``l1_retry_budgets`` block of the config into a live policy.
+
+    Thin on purpose: the required-setting checks live next to the code that uses
+    them, in :func:`arc_ops.levels.l1_retry_budgets.build`, so a level cannot be
+    wired up correctly here and validated nowhere.
+    """
+    return _build_l1(config)
+
+
+#: One entry per built level. A level that is not in here raises, which is why
+#: adding a level is a two-line change and forgetting to add it is not silent.
+BUILDERS: dict[int, Any] = {0: build_l0_store, 1: build_l1_policy}
+
+
 def build(index: int, config: Mapping[str, Any]) -> Any:
     """Build whichever level the caller asked for, or say why it cannot."""
     spec = spec_for(index)
-    if index == 0:
-        return build_l0_store(config)
+    builder = BUILDERS.get(index)
+    if builder is not None:
+        return builder(config)
     raise LevelNotBuilt("L%d %s is not built yet. %s" % (spec.index, spec.title, spec.teaser))

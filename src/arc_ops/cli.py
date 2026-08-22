@@ -9,6 +9,7 @@ from typing import Optional, Sequence
 from . import __version__
 from .config import DEFAULT_PATH, load
 from .levels.l0_idempotency.demo import main as l0_demo
+from .levels.l1_retry_budgets.demo import main as l1_demo
 from .registry import LEVELS, build
 
 
@@ -30,6 +31,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("levels", help="list the nine levels and what is built")
     sub.add_parser("config", help="print the parsed config")
     sub.add_parser("l0", help="run every L0 measurement")
+    sub.add_parser("l1", help="run every L1 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -39,10 +41,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for key in sorted(cfg):
             print("%s: %s" % (key, cfg[key]))
         store = build(0, cfg)
-        print("\nl0 store -> %s(window_seconds=%s)" % (type(store).__name__, store.window_seconds))
+        print("\nl0 store  -> %s(window_seconds=%s)"
+              % (type(store).__name__, store.window_seconds))
+        policy = build(1, cfg)
+        print("l1 policy -> %s" % policy.as_dict())
+        print("l1 fleet ceiling at 100 req/tick -> %.1f  (the per-call limit alone allows %.1f)"
+              % (policy.fleet_ceiling(100.0), 100.0 * (1 + policy.max_retries)))
         return 0
     if args.command == "l0":
         return l0_demo()
+    if args.command == "l1":
+        return l1_demo()
     parser.print_help()
     return 1
 

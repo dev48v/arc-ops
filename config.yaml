@@ -30,14 +30,43 @@ l0_idempotency:
     in_flight_status: in_flight
 
 # ---------------------------------------------------------------------------
-# L1 -- Retry budgets        PLANNED
+# L1 -- Retry budgets        BUILT
 #   token_bucket (default) | circuit_breaker | none
+#
+# `none` is the amplification control. Like L0 `unsafe` store it is selectable
+# on purpose: the repo will show you the retry storm, because that is the only
+# way the budget is proved to be doing something.
 # ---------------------------------------------------------------------------
 l1_retry_budgets:
   use: token_bucket
   settings:
+    # No default. The fraction of SUCCESSFUL traffic you are willing to spend
+    # on retries -- 0.1 means at most one retry per ten successes. This, and
+    # not max_retries, is what bounds the load the dependency feels: it caps
+    # the fleet at (1 + ratio) x normal regardless of how many clients there
+    # are. During a total outage there are no successes, so it drains to zero
+    # and retries stop by construction.
     budget_ratio: 0.1
+    # No default either. none | equal | full | decorrelated. `none` is a real
+    # and measured answer -- exponential backoff with no jitter leaves a
+    # synchronised fleet synchronised -- but it has to be chosen out loud.
     jitter: full
+    # The per-call limit. Kept last on purpose: it is the setting every
+    # codebase has and the least important of the four.
+    max_retries: 3
+    # Ticks. The first retry waits up to base, then 2x, 4x, capped.
+    base_ticks: 4
+    cap_ticks: 64
+    # The floor the token bucket starts at, so a low-traffic caller can retry
+    # at all. It is also exactly the hole through which a little amplification
+    # gets back in, which is why it is a parameter and not a constant.
+    min_tokens: 10
+    # Read only when use = circuit_breaker. Required in that case: how many
+    # consecutive failures mean "down" is the trade this level measures in
+    # both directions.
+    failure_threshold: 5
+    cooldown_ticks: 5
+    half_open_probes: 1
 
 # ---------------------------------------------------------------------------
 # L2 -- Cost caps            PLANNED
