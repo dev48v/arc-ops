@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=78.1.1", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arc-ops"
+version = "0.1.0"
+description = "How to run an agent that touches real systems without getting paged. Nine levels, each with a measured control. Standard library only."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Devanshu Biswas" }]
+keywords = ["agents", "idempotency", "reliability", "operations", "retries", "self-hosted"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Systems Administration",
+]
+
+# Deliberately empty. The runtime is the Python standard library: hashlib for
+# keys, sqlite3 for the durable store, threading for the race harness. An
+# operations toolkit you cannot install on a locked-down box is one you will
+# not have during the incident it was written for.
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.urls]
+Homepage = "https://github.com/dev48v/arc-ops"
+Repository = "https://github.com/dev48v/arc-ops"
+Issues = "https://github.com/dev48v/arc-ops/issues"
+
+[project.scripts]
+arc-ops = "arc_ops.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

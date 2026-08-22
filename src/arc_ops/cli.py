@@ -1,0 +1,51 @@
+"""``arc-ops levels`` / ``arc-ops l0`` / ``arc-ops config``."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from typing import Optional, Sequence
+
+from . import __version__
+from .config import DEFAULT_PATH, load
+from .levels.l0_idempotency.demo import main as l0_demo
+from .registry import LEVELS, build
+
+
+def _levels() -> int:
+    for spec in LEVELS:
+        mark = "built" if spec.built else "planned"
+        print("L%d  %-22s [%s]" % (spec.index, spec.title, mark))
+        print("     %s" % spec.question)
+        if spec.options:
+            print("     options: %s (default %s)" % (", ".join(spec.options), spec.default))
+    return 0
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(prog="arc-ops", description="Arc Ops - run agents safely.")
+    parser.add_argument("--version", action="version", version=__version__)
+    parser.add_argument("--config", default=DEFAULT_PATH)
+    sub = parser.add_subparsers(dest="command")
+    sub.add_parser("levels", help="list the nine levels and what is built")
+    sub.add_parser("config", help="print the parsed config")
+    sub.add_parser("l0", help="run every L0 measurement")
+
+    args = parser.parse_args(argv)
+    if args.command == "levels":
+        return _levels()
+    if args.command == "config":
+        cfg = load(args.config)
+        for key in sorted(cfg):
+            print("%s: %s" % (key, cfg[key]))
+        store = build(0, cfg)
+        print("\nl0 store -> %s(window_seconds=%s)" % (type(store).__name__, store.window_seconds))
+        return 0
+    if args.command == "l0":
+        return l0_demo()
+    parser.print_help()
+    return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

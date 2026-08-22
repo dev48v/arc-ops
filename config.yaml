@@ -1,0 +1,108 @@
+# Arc Ops -- one line per level says which implementation is wired.
+#
+# Nine levels. L0 is built; L1-L8 are declared here on purpose so the shape of
+# the finished thing is visible from day one, and so `arc-ops levels` can list
+# them. Selecting an unbuilt level raises LevelNotBuilt rather than quietly
+# doing nothing -- silence is the failure mode this whole series exists to
+# remove.
+
+# ---------------------------------------------------------------------------
+# L0 -- Idempotency          BUILT
+#   memory (default) | sqlite | unsafe
+#
+# `unsafe` is the check-then-act control. It is selectable on purpose: the
+# repo will happily show you the double effect, which is the only way the
+# guard is proved to be doing something.
+# ---------------------------------------------------------------------------
+l0_idempotency:
+  use: memory
+  settings:
+    # No default. Twenty-four hours is what most payment APIs use, and it is
+    # a policy decision with money on both sides: shorter and a slow retry
+    # re-executes, longer and a genuinely-new identical call is swallowed.
+    window_seconds: 86400
+    # intent (default) | payload | payload_sorted | naive_canonical
+    # Everything except `intent` is a control that fails on the fixture set.
+    key: intent
+    # sqlite only. ":memory:" for tests, a path for a store that survives a
+    # restart -- which is the whole reason a real deployment picks sqlite.
+    path: ":memory:"
+    in_flight_status: in_flight
+
+# ---------------------------------------------------------------------------
+# L1 -- Retry budgets        PLANNED
+#   token_bucket (default) | circuit_breaker | none
+# ---------------------------------------------------------------------------
+l1_retry_budgets:
+  use: token_bucket
+  settings:
+    budget_ratio: 0.1
+    jitter: full
+
+# ---------------------------------------------------------------------------
+# L2 -- Cost caps            PLANNED
+#   hard_abort (default) | soft_warn | none
+# ---------------------------------------------------------------------------
+l2_cost_caps:
+  use: hard_abort
+  settings:
+    max_tokens_per_run: 200000
+    max_steps: 40
+
+# ---------------------------------------------------------------------------
+# L3 -- Approval gates       PLANNED
+#   harness_gate (default) | prompt_only | none
+# ---------------------------------------------------------------------------
+l3_approval_gates:
+  use: harness_gate
+  settings:
+    require_human_for: [delete, refund, deploy, email_customer]
+
+# ---------------------------------------------------------------------------
+# L4 -- Determinism & replay PLANNED
+#   record_replay (default) | seed_only | none
+# ---------------------------------------------------------------------------
+l4_determinism:
+  use: record_replay
+  settings:
+    cassette_dir: .arc_ops/cassettes
+
+# ---------------------------------------------------------------------------
+# L5 -- Sandboxing           PLANNED
+#   subprocess_jail (default) | container | none
+# ---------------------------------------------------------------------------
+l5_sandboxing:
+  use: subprocess_jail
+  settings:
+    allow_network: false
+    writable_paths: [.arc_ops/work]
+
+# ---------------------------------------------------------------------------
+# L6 -- Audit trails         PLANNED
+#   event_log (default) | summary_log | none
+# ---------------------------------------------------------------------------
+l6_audit_trails:
+  use: event_log
+  settings:
+    path: .arc_ops/audit.jsonl
+    record_inputs: true
+
+# ---------------------------------------------------------------------------
+# L7 -- Queues & concurrency PLANNED
+#   lease (default) | advisory_lock | none
+# ---------------------------------------------------------------------------
+l7_queues:
+  use: lease
+  settings:
+    lease_seconds: 30
+    max_redeliveries: 5
+
+# ---------------------------------------------------------------------------
+# L8 -- Incident response    PLANNED
+#   kill_switch (default) | drain | none
+# ---------------------------------------------------------------------------
+l8_incident_response:
+  use: kill_switch
+  settings:
+    poll_seconds: 2
+    flag_path: .arc_ops/STOP
