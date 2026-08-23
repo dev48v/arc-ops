@@ -1,6 +1,6 @@
 # Arc Ops -- one line per level says which implementation is wired.
 #
-# Nine levels. L0 is built; L1-L8 are declared here on purpose so the shape of
+# Nine levels. L0-L2 are built; L3-L8 are declared here on purpose so the shape of
 # the finished thing is visible from day one, and so `arc-ops levels` can list
 # them. Selecting an unbuilt level raises LevelNotBuilt rather than quietly
 # doing nothing -- silence is the failure mode this whole series exists to
@@ -69,14 +69,45 @@ l1_retry_budgets:
     half_open_probes: 1
 
 # ---------------------------------------------------------------------------
-# L2 -- Cost caps            PLANNED
+# L2 -- Cost caps            BUILT
 #   hard_abort (default) | soft_warn | none
+#
+# TWO controls live here, both selectable on purpose. `soft_warn` is perfect
+# accounting with no authority to act on it -- a spend dashboard -- and `none`
+# has no accounting at all, which is what most agent loops actually run. The
+# repo will happily show you both bills, because that is the only way the cap
+# is proved to be doing something.
 # ---------------------------------------------------------------------------
 l2_cost_caps:
   use: hard_abort
   settings:
-    max_tokens_per_run: 200000
-    max_steps: 40
+    # No default. The ceiling is somebody money, in whole cents, and a library
+    # that picks one has picked your budget. Both controls need it too, so that
+    # ignoring it is a measurable quantity rather than a different experiment.
+    max_cost_cents: 1200
+    # No default either. run_end | step | call | chunk. Where the cap is checked
+    # decides what it can stop: `run_end` is a dashboard and is a legal, measured
+    # answer, but it has to be chosen out loud. Note that `chunk` cannot split an
+    # uninterruptible call, so on the reference run it is identical to `call` at
+    # 60% of all possible ceilings.
+    check_at: call
+    # Percent. Read only when use = hard_abort, and required in that case: a hard
+    # cap has to decide BEFORE the call, so it needs a pre-flight estimate, and
+    # how far to inflate that estimate is the trade this level measures in both
+    # directions. 200 buys zero overrun and 70 false refusals out of 200 runs.
+    estimate_safety: 150
+    # drop | restart | resume. What happens to the work the abort threw away.
+    # `restart` never finishes under the same ceiling -- every attempt bills the
+    # identical amount -- so this defaults to resume, which needs L0 keys to be
+    # safe: a replayed step re-commits the effects it already committed.
+    recovery: resume
+    # Cents per checkpoint write. Breakeven against giving up and lifting the
+    # cap is 164 on the measured fleet.
+    checkpoint_overhead_cents: 10
+    # check_then_act | atomic | sharded. How a shared budget survives N workers.
+    # check_then_act is the L0 claim race denominated in money: 8 workers spend
+    # 1.6x the budget and the counter reports 200 of the 1600 cents.
+    concurrency: atomic
 
 # ---------------------------------------------------------------------------
 # L3 -- Approval gates       PLANNED

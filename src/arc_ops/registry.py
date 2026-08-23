@@ -15,6 +15,7 @@ from .levels.l0_idempotency.store import STORES
 from .levels.l1_retry_budgets import SPEC as L1
 from .levels.l1_retry_budgets import build as _build_l1
 from .levels.l2_cost_caps import SPEC as L2
+from .levels.l2_cost_caps import build as _build_l2
 from .levels.l3_approval_gates import SPEC as L3
 from .levels.l4_determinism import SPEC as L4
 from .levels.l5_sandboxing import SPEC as L5
@@ -85,9 +86,19 @@ def build_l1_policy(config: Mapping[str, Any]) -> Any:
     return _build_l1(config)
 
 
+def build_l2_policy(config: Mapping[str, Any]) -> Any:
+    """Turn the ``l2_cost_caps`` block of the config into a live cost policy.
+
+    Thin for the same reason :func:`build_l1_policy` is: the required-setting
+    checks live next to the code that reads them, so a level cannot be wired up
+    here and validated nowhere.
+    """
+    return _build_l2(config)
+
+
 #: One entry per built level. A level that is not in here raises, which is why
 #: adding a level is a two-line change and forgetting to add it is not silent.
-BUILDERS: dict[int, Any] = {0: build_l0_store, 1: build_l1_policy}
+BUILDERS: dict[int, Any] = {0: build_l0_store, 1: build_l1_policy, 2: build_l2_policy}
 
 
 def build(index: int, config: Mapping[str, Any]) -> Any:

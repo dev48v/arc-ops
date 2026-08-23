@@ -18,12 +18,14 @@ from arc_ops.levels.l0_idempotency.store import (
 )
 from arc_ops.levels.l1_retry_budgets import RetryPolicy
 from arc_ops.levels.l1_retry_budgets.budget import NoBudget, TokenBucketBudget
+from arc_ops.levels.l2_cost_caps import CostPolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
     build,
     build_l0_store,
     build_l1_policy,
+    build_l2_policy,
     built_levels,
     spec_for,
 )
@@ -35,10 +37,11 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_two_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1]
+def test_exactly_three_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1, 2]
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
+    assert spec_for(2).title == "Cost caps"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -131,7 +134,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [2, 3, 4, 5, 6, 7, 8])
+@pytest.mark.parametrize("index", [3, 4, 5, 6, 7, 8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -149,12 +152,13 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 7 and out.count("[built]") == 2
+    assert out.count("[planned]") == 6 and out.count("[built]") == 3
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
     assert "token_bucket" in out
     assert "110.0" in out and "400.0" in out
+    assert "hard_abort" in out and "check_at" in out
 
 
 def test_the_package_declares_a_version():
@@ -234,4 +238,109 @@ def test_every_built_level_has_a_builder_and_no_unbuilt_one_does():
 def test_the_l1_policy_serialises_for_the_cli():
     d = _l1().as_dict()
     for key in ("use", "max_retries", "backoff", "jitter", "budget", "budget_ratio"):
+        assert key in d
+
+
+# --------------------------------------------------------------------- L2 wiring
+def _l2(use="hard_abort", **settings):
+    base = {"max_cost_cents": 1200, "check_at": "call", "estimate_safety": 150}
+    base.update(settings)
+    return build_l2_policy({"l2_cost_caps": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l2_policy():
+    policy = build(2, load(DEFAULT_PATH))
+    assert isinstance(policy, CostPolicy)
+    assert policy.use == "hard_abort"
+    assert policy.max_cost_cents == 1200
+    assert policy.check_at == "call"
+    assert policy.estimate_safety == 150
+    assert policy.enforcing is True
+
+
+def test_the_ceiling_has_no_default_anywhere_in_the_stack():
+    with pytest.raises(KeyError):
+        build_l2_policy({"l2_cost_caps": {"use": "hard_abort",
+                                          "settings": {"check_at": "call",
+                                                       "estimate_safety": 150}}})
+
+
+def test_the_check_point_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l2_policy({"l2_cost_caps": {"use": "hard_abort",
+                                          "settings": {"max_cost_cents": 100,
+                                                       "estimate_safety": 150}}})
+
+
+def test_checking_after_the_run_is_a_legal_answer_but_has_to_be_chosen_out_loud():
+    assert _l2(check_at="run_end").check_at == "run_end"
+    with pytest.raises(KeyError):
+        _l2(check_at="hourly")
+
+
+def test_the_hard_abort_option_requires_a_preflight_estimate_multiplier():
+    with pytest.raises(KeyError):
+        build_l2_policy({"l2_cost_caps": {"use": "hard_abort",
+                                          "settings": {"max_cost_cents": 100,
+                                                       "check_at": "call"}}})
+    # the controls do not need one, because they never refuse anything
+    assert build_l2_policy({"l2_cost_caps": {"use": "soft_warn",
+                                             "settings": {"max_cost_cents": 100,
+                                                          "check_at": "call"}}}).enforcing is False
+
+
+def test_both_controls_still_have_to_state_the_ceiling_they_ignore():
+    """Otherwise a control row and an enforcing row are different experiments."""
+    for use in ("soft_warn", "none"):
+        with pytest.raises(KeyError):
+            build_l2_policy({"l2_cost_caps": {"use": use, "settings": {"check_at": "call"}}})
+
+
+def test_the_config_can_select_the_unbounded_control():
+    assert _l2(use="none").cap is None
+    assert _l2(use="soft_warn").cap == 1200
+    assert _l2(use="hard_abort").cap == 1200
+
+
+def test_only_the_enforcing_policy_actually_stops_the_reference_run():
+    assert _l2(use="hard_abort", max_cost_cents=250).execute().completed is False
+    assert _l2(use="soft_warn", max_cost_cents=250).execute().completed is True
+    assert _l2(use="none", max_cost_cents=250).execute().completed is True
+
+
+def test_an_unknown_l2_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l2(use="stripe_alert")
+
+
+def test_a_ceiling_of_zero_is_refused_rather_than_run_nothing_silently():
+    with pytest.raises(ValueError):
+        _l2(max_cost_cents=0)
+    with pytest.raises(ValueError):
+        _l2(estimate_safety=0)
+    with pytest.raises(ValueError):
+        _l2(checkpoint_overhead_cents=-1)
+
+
+def test_the_recovery_and_concurrency_options_are_validated_too():
+    assert _l2(recovery="restart").recovery == "restart"
+    assert _l2(concurrency="check_then_act").concurrency == "check_then_act"
+    with pytest.raises(KeyError):
+        _l2(recovery="pray")
+    with pytest.raises(KeyError):
+        _l2(concurrency="optimistic")
+
+
+def test_the_worst_case_bill_is_the_ceiling_plus_one_indivisible_unit():
+    policy = _l2(max_cost_cents=250)
+    assert policy.worst_case_bill() == 650  # 250 + the 400 cent unit
+    # neither control has a worst case below the whole price of the run
+    assert _l2(use="soft_warn", max_cost_cents=250).worst_case_bill() == 741
+    assert _l2(use="none", max_cost_cents=250).worst_case_bill() == 741
+
+
+def test_the_l2_policy_serialises_for_the_cli():
+    d = _l2().as_dict()
+    for key in ("use", "max_cost_cents", "check_at", "estimate_safety", "recovery",
+                "checkpoint_overhead_cents", "concurrency", "enforcing"):
         assert key in d

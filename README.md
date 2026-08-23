@@ -19,7 +19,8 @@ Python, **standard library only**. No paid API, no service to sign up for, no
 git clone https://github.com/dev48v/arc-ops && cd arc-ops
 python -m arc_ops.levels.l0_idempotency.demo   # every L0 number below, recomputed
 python -m arc_ops.levels.l1_retry_budgets.demo # every L1 number below, recomputed
-python -m pytest -q                            # 238 tests, no network, no model
+python -m arc_ops.levels.l2_cost_caps.demo     # every L2 number below, recomputed
+python -m pytest -q                            # 369 tests, no network, no model
 ```
 
 ---
@@ -30,7 +31,7 @@ python -m pytest -q                            # 238 tests, no network, no model
 |---|---|---|---|
 | **0** | **Idempotency** | If a tool call is retried, does the effect happen twice? | ✅ **built** |
 | **1** | **Retry budgets** | When a dependency is failing, do my retries make it worse? | ✅ **built** |
-| 2 | Cost caps | Can a run be stopped mid-flight, or do I only find out on the invoice? | planned |
+| **2** | **Cost caps** | Can a run be stopped mid-flight, or do I only find out on the invoice? | ✅ **built** |
 | 3 | Approval gates | What must never fire without a human, and where is that enforced? | planned |
 | 4 | Determinism & replay | Can I re-run this transcript and get the same decisions? | planned |
 | 5 | Sandboxing | What can this agent reach when it is wrong? | planned |
@@ -44,9 +45,10 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml, build the L0 store and the L1 policy it names
+arc-ops config     # parse config.yaml, build the L0 store, the L1 policy and the L2 cap
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
+arc-ops l2         # run every L2 measurement
 ```
 
 ---
@@ -328,6 +330,214 @@ prints the live policy and both ceilings side by side.
 
 ---
 
+## L2 — Cost caps
+
+A ceiling that actually stops a run, not a bill you read afterwards. One sentence:
+**a cap is a number *and* a place, and the place is the half nobody writes down.**
+`max_cost = $5` says nothing about what happens when the fifth dollar is spent
+halfway through a tool call that cannot be interrupted. Everything below is
+measured by `python -m arc_ops.levels.l2_cost_caps.demo`.
+
+The reference run is a month-end close: 6 steps, 8 calls, **72 billing units, 741
+cents** — and **400 of those 741 cents are one indivisible unit**, a bulk reprice
+that bills once and cannot be stopped once it has started. That single attribute
+drives most of the level.
+
+### 1. A dashboard is not a cap
+
+Three delays sit between a budget being exceeded and anything reacting, and they
+compose: reporting granularity, aggregation lag, poll interval. Ceiling 250 cents,
+identical work:
+
+| observer | reacted at tick | ticks late | spend | overrun |
+|---|---|---|---|---|
+| **after the run (control)** | 72 | 41 | **741** | **491** |
+| poll 10, lag 5, per step | 50 | 19 | 626 | 376 |
+| poll 1, lag 5, per chunk | 36 | 5 | 551 | 301 |
+| poll 1, lag 0, per step | 41 | 10 | 581 | 331 |
+| poll 1, lag 0, per chunk | 31 | **0** | **521** | **271** |
+
+Enforcing at all is worth **220¢** on this run; making the telemetry instant is
+worth another **105¢**. And the best observer money can buy still overruns by
+**271**, because the 400-cent call had already started.
+
+**The measurement that makes "we have a spend dashboard" not an answer: the cost
+of a fixed delay is not fixed.** Sweep the ceiling across all 741 possible values
+with the observer held constant at one tick of lag:
+
+| one tick of lag | marginal cost |
+|---|---|
+| cheapest ceiling | **3¢** |
+| dearest ceiling (110) | **400¢** |
+| spread | **133×** |
+
+Same delay, same poll rate, one tick late in every single row. Only the money
+moves, because a uniform delay applied to a non-uniform burn rate produces a
+non-uniform bill. Seconds are the wrong unit for this and cents are the right one.
+
+A second thing people get backwards: **a slow poll swallows the lag entirely.** At
+poll 10 and poll 20, removing five ticks of aggregation lag is worth **exactly
+zero** — the enforcer was not going to look during it anyway.
+
+### 2. Where you check decides what you can stop
+
+Same ceiling, four places, identical work. `run_end` is the control — perfect
+accounting with no authority to act on it:
+
+| check at | ceiling 100 → bill | overrun | ceiling 250 → bill | overrun |
+|---|---|---|---|---|
+| **run_end (control)** | 741 | **641** | 741 | **491** |
+| step | 121 | 21 | 581 | 331 |
+| call | 109 | 9 | **521** | **271** |
+| chunk | **101** | **1** | **521** | **271** |
+
+Read the ceiling-250 column twice. **Per-chunk and per-call are identical**,
+because the unit that crosses the line is the 400-cent reprice and no cap can
+split it. Swept across all 741 possible ceilings:
+
+| check at | mean overrun | max overrun | exact at | worst bill |
+|---|---|---|---|---|
+| run_end (control) | 370.00 | 740 | 1 ceiling | 741× |
+| step | 163.65 | 459 | 6 | 24× |
+| call | 129.96 | **399** | 8 | 24× |
+| chunk | 108.66 | **399** | 72 | **4.27× (ceiling 122)** |
+
+**The finest granularity you can build has exactly the same worst case as the
+cheapest one**, and it is byte-identical at **445 of 741 ceilings (60%)**. It saves
+21.3¢ per ceiling on average — real, and not where anybody thinks it is. Fine
+granularity helps in the cheap region; the money is in the calls nothing can
+split. A ceiling of **122¢ produces a bill of 521¢** however finely it is checked,
+and no cap on this run can ever beat `cap + 400`.
+
+### 3. Estimation before the call, not accounting after it
+
+Accounting cannot refuse a call: it knows the spend *before*, and what matters is
+the spend *after*. A pre-flight estimate can refuse — and it is wrong in both
+directions. Fleet of 200 runs, ceiling 1,200¢, estimator error ±60%:
+
+| safety × | completed | overrun | false refusals | tasks lost to caution |
+|---|---|---|---|---|
+| 50% | 129 | **1,894** | 0 | 0 |
+| 100% | 128 | 419 | 17 | 1 |
+| 150% | 120 | 27 | 45 | 9 |
+| **200%** | 107 | **0** | **70** | **22** |
+| 300% | 80 | 0 | 110 | 49 |
+
+A **perfect** estimator (zero error, safety 100%) produces **0 overrun and 0 false
+refusals** — so every overrun above is an *information* problem, not an enforcement
+one. But once the estimator has any error at all, **no safety multiplier zeroes
+both**: getting the overrun to zero costs 70 false refusals out of 200 runs and 22
+tasks that would have finished. A false refusal never appears on the invoice, which
+is exactly why a level about invoices has to count it.
+
+The errors are also not evenly distributed. At safety 100%, **322 of the 419 cents
+of overrun (77%) come from calls that cannot be interrupted**, though those calls
+are only 42% of the spend. Under-estimating a stream is cheap; under-estimating an
+indivisible purchase is the whole breach.
+
+| estimator error | cheapest safety × with zero overrun |
+|---|---|
+| ±0% | 100% (and zero false refusals) |
+| ±20% | 125% |
+| ±60% | 200% |
+| ±80% | **no multiplier in the sweep achieves it** |
+
+### 4. A hard abort leaves partial work — and the cap does not save money
+
+Half a task is worth nothing to whoever asked for it, so the number is not spend.
+It is **cost per completed task**. Fleet of 200, no cap at all: 200 completed,
+209,244¢, **1,046¢ per delivered task**.
+
+| cap | completed | spend | wasted | waste % | cost/task | vs control |
+|---|---|---|---|---|---|---|
+| 400 | 24 | 94,031 | **84,520** | **90%** | **3,918** | **3.74×** |
+| 800 | 87 | 155,187 | 100,424 | 65% | 1,784 | 1.71× |
+| 1,200 | 142 | 188,730 | 74,327 | 39% | 1,329 | 1.27× |
+| 2,000 | 195 | 207,836 | 10,637 | 5% | 1,066 | 1.02× |
+| 2,500 | 200 | 209,244 | 0 | 0% | 1,046 | 1.00× |
+
+**Every ceiling that changes anything at all makes cost per delivered task worse
+than having no cap.** Not one row in the sweep improves it. At cap 400 the cap
+"saved" 115,213¢ of spend and **90% of everything it did spend bought nothing**. A
+cap does not reduce cost; it reclassifies it from delivered work into waste. Who
+absorbs that is not the budget owner — it is whoever asked for the task that died
+at ninety per cent, and their loss appears nowhere in the spend report the cap was
+installed to improve.
+
+**And retrying is worse than doing nothing.** 58 runs aborted at ceiling 1,200:
+
+| recovery | attempts | finished | spend | every attempt identical |
+|---|---|---|---|---|
+| drop | 58 | **0** | 74,327 | — |
+| **restart** | 696 | **0** | **891,924** | **yes** |
+| resume from checkpoint | 116 | **58** | **102,198** | no |
+
+Restarting under the same ceiling **never finishes anything, ever**: attempt twelve
+bills the identical amount as attempt one, because it fails in the identical place.
+It is not slow recovery, it is a loop with an invoice — 8.7× the spend for zero
+deliveries. Resume finishes all 58 for **1.08× the uncapped price**, which makes
+the cap very nearly free.
+
+Checkpoints are not free either. Against the honest alternative — eat the wasted
+first attempt, then rerun with the cap lifted (74,327 + 94,841 = **169,168¢**) —
+408 checkpoints were written and the **breakeven is 164¢ per step**. Above that,
+writing the state down costs more than the work the state saves.
+
+### 5. The L0 door: a resumed run must not re-do effects
+
+Resuming replays the step that was in flight, and the calls inside it that had
+already committed their effects commit them again. That is a duplicate effect
+caused by a *cost control*, and L2 cannot fix it. Real L0 `Ledger`, real
+`GuardedHandler`, money in cents:
+
+| recovery | L0 key | replayed calls | duplicate effects | duplicate ¢ |
+|---|---|---|---|---|
+| restart | no | 666 | **259** | **662,900** |
+| restart | **yes** | 666 | 0 | **0** |
+| resume | no | 49 | **18** | **44,900** |
+| resume | **yes** | 49 | 0 | **0** |
+
+Checkpointing cuts the duplicated money by **93.2%** and **not to zero**. Only the
+key removes it. And the key does nothing about the 891,924¢ a restart re-spends.
+Neither mechanism covers the other failure — the same conclusion L0 reached about
+keys and compare-and-set, and L1 reached about classifiers and keys.
+
+### 6. Concurrency defeats a naive counter
+
+One budget, eight workers, 200¢ each, 1,000¢ cap. The check and the act are two
+operations, so a `threading.Barrier` forces every read before any write and the
+failure is deterministic rather than flaky — the same harness L0 uses on its claim
+race:
+
+| meter | admitted | committed | **counter says** | overspend | counter wrong by |
+|---|---|---|---|---|---|
+| **check_then_act (control)** | 8 | **1,600** | **200** | **600** | **1,400** |
+| atomic reservation | 5 | **1,000** | 1,000 | **0** | **0** |
+| sharded (cap ÷ workers) | **0** | **0** | 0 | 0 | 0 |
+
+Two failures, not one. The budget is overspent by 60% **and the counter reports 200
+of the 1,600 cents**, so the overspend is invisible on the very meter installed to
+catch it. The overspend is `N × cost − cap` exactly, at every worker count.
+
+The plausible fix is worse in the other direction. Sharding the budget removes the
+race by making the budget unusable: past **6 workers** (`cap ÷ cost + 1`, predicted
+and measured) a 1,000¢ budget **cannot fund a single 200¢ call** and refuses
+everything while spending nothing. Only the atomic reservation spends exactly the
+budget and reports it correctly.
+
+### 7. Two settings with no default anywhere
+
+`max_cost_cents` and `check_at` are both required by `build()` and have no default
+anywhere in the stack — the same rule as L0 `window_seconds` and L1 `budget_ratio`.
+`check_at: run_end` is a legal and measured answer (it is what a dashboard is); it
+just has to be chosen out loud. `estimate_safety` is required only when
+`use: hard_abort`, because only a policy that refuses calls needs a pre-flight
+number. **Both controls must still state the ceiling they are ignoring**, so a
+control row and an enforcing row are comparable numbers rather than two different
+experiments.
+
+---
+
 ## Repo layout
 
 ```
@@ -354,9 +564,17 @@ src/arc_ops/
       storm.py                       the tick-by-tick metastable simulation
       classify.py                    retryable | non-retryable | ambiguous, and L0
       demo.py                        every measurement, printed
-    l2_cost_caps/ ... l8_incident_response/       placeholders that raise
+    l2_cost_caps/
+      run.py                         calls, steps, runs; interruptible or not
+      meter.py                       run_end (control) | step | call | chunk
+      observe.py                     poll interval, aggregation lag, granularity
+      estimate.py                    pre-flight estimates and both error curves
+      abort.py                       cost per completed task, resume vs restart, L0
+      race.py                        one budget, N workers, forced interleaving
+      demo.py                        every measurement, printed
+    l3_approval_gates/ ... l8_incident_response/    placeholders that raise
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               238 tests, no network, no model
+tests/                               369 tests, no network, no model
 ```
 
 ## Honest scope
@@ -375,5 +593,14 @@ forecasts for your service. What *is* real and portable: the ceiling arithmetic,
 the fact that a success-funded budget self-extinguishes during a total outage, the
 histogram showing that exponential backoff leaves a synchronised fleet
 synchronised, and the two-by-two with L0.
+
+The L2 cost model is integer cents over a synthetic run shape, not a token
+counter wired to a provider price list: no rate limits, no cache hits, no
+per-model tiers, and the checkpoint overhead is a flat per-step number rather
+than a serialisation cost. What *is* real and portable: an uninterruptible call
+cannot be stopped by any cap however finely it is checked, a fixed telemetry
+delay does not have a fixed price, a hard abort converts spend into waste rather
+than removing it, a restart under the same ceiling makes no progress at all, and
+a shared budget guarded by check-then-act overspends *and* misreports.
 
 MIT © Devanshu Biswas.

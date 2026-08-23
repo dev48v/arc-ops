@@ -10,6 +10,8 @@ from . import __version__
 from .config import DEFAULT_PATH, load
 from .levels.l0_idempotency.demo import main as l0_demo
 from .levels.l1_retry_budgets.demo import main as l1_demo
+from .levels.l2_cost_caps.demo import main as l2_demo
+from .levels.l2_cost_caps.run import REFERENCE_RUN
 from .registry import LEVELS, build
 
 
@@ -32,6 +34,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("config", help="print the parsed config")
     sub.add_parser("l0", help="run every L0 measurement")
     sub.add_parser("l1", help="run every L1 measurement")
+    sub.add_parser("l2", help="run every L2 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -47,11 +50,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("l1 policy -> %s" % policy.as_dict())
         print("l1 fleet ceiling at 100 req/tick -> %.1f  (the per-call limit alone allows %.1f)"
               % (policy.fleet_ceiling(100.0), 100.0 * (1 + policy.max_retries)))
+        cost = build(2, cfg)
+        print("l2 policy -> %s" % cost.as_dict())
+        print("l2 ceiling %d checked at %s -> worst case %d + %d, because the largest "
+              "indivisible billing unit of the reference run cannot be stopped once it "
+              "has started"
+              % (cost.max_cost_cents, cost.check_at, cost.max_cost_cents,
+                 REFERENCE_RUN.largest_unit))
         return 0
     if args.command == "l0":
         return l0_demo()
     if args.command == "l1":
         return l1_demo()
+    if args.command == "l2":
+        return l2_demo()
     parser.print_help()
     return 1
 
