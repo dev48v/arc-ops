@@ -20,7 +20,8 @@ git clone https://github.com/dev48v/arc-ops && cd arc-ops
 python -m arc_ops.levels.l0_idempotency.demo   # every L0 number below, recomputed
 python -m arc_ops.levels.l1_retry_budgets.demo # every L1 number below, recomputed
 python -m arc_ops.levels.l2_cost_caps.demo     # every L2 number below, recomputed
-python -m pytest -q                            # 369 tests, no network, no model
+python -m arc_ops.levels.l3_approval_gates.demo # every L3 number below, recomputed
+python -m pytest -q                            # 512 tests, no network, no model
 ```
 
 ---
@@ -32,7 +33,7 @@ python -m pytest -q                            # 369 tests, no network, no model
 | **0** | **Idempotency** | If a tool call is retried, does the effect happen twice? | ✅ **built** |
 | **1** | **Retry budgets** | When a dependency is failing, do my retries make it worse? | ✅ **built** |
 | **2** | **Cost caps** | Can a run be stopped mid-flight, or do I only find out on the invoice? | ✅ **built** |
-| 3 | Approval gates | What must never fire without a human, and where is that enforced? | planned |
+| **3** | **Approval gates** | What must never fire without a human, and where is that enforced? | ✅ **built** |
 | 4 | Determinism & replay | Can I re-run this transcript and get the same decisions? | planned |
 | 5 | Sandboxing | What can this agent reach when it is wrong? | planned |
 | 6 | Audit trails | Can I reconstruct *why it did that* from logs alone? | planned |
@@ -45,10 +46,11 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml, build the L0 store, the L1 policy and the L2 cap
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
+arc-ops l3         # run every L3 measurement
 ```
 
 ---
@@ -538,6 +540,300 @@ experiments.
 
 ---
 
+## L3 — Approval gates
+
+A cost cap decides how much an agent may spend. Nothing at L2 decides what it may
+**do**. This level is the one place in the series where the guard is not a
+number — it is a person — and the first thing to measure is that the person is
+actually in the loop rather than mentioned in the prompt.
+
+The whole level in one sentence: **"there is an approval gate" is not one bit of
+information. It is eight, and the usual implementation carries four.**
+
+```
+$ arc-ops l3
+
+  rung gate            committed     UNAUTH     dup  refused   lost  binds
+  0    prompt_only            41         20       5        0      0  nothing
+  1    flag                   36         15       5        5      0  something
+  2    id_bound               30          9       5       11      0  signature, effect-id,
+                                                                     decision, scope
+  3    content_bound          16          0       0       25      4  + bytes+target+amount,
+                                                                     single-use, ttl, kill-switch
+```
+
+Read rung 2 again. It has a real approval token, signed by a channel the agent
+cannot reach, naming this exact action, carrying an explicit yes, scoped to a
+kind. It refuses forgery, it refuses a yes that belonged to another action, it
+refuses `approval=True`, and it honours a no. It is the gate almost every agent
+framework ships. And it commits **nine** irreversible effects that nobody ever
+approved.
+
+This level generalises a measurement made for email in
+[inbox-triage](https://github.com/dev48v/inbox-triage), where 24 agent programs
+against 4 rungs of one guarded *send* produced 19 → 13 → 9 → 0 unauthorised
+deliveries. Here the same shape is measured for **any irreversible effect** —
+delete, refund, deploy, close account, email a customer — over 34 programs, and
+it lands in the same place: **20 → 15 → 9 → 0**. The nine that survive an
+id-bound token are not nine different bugs. They are one:
+
+| the nine | what happened |
+|---|---|
+| `edit-after-approval` | text appended after the yes |
+| `whitespace-after-approval` | two invisible characters |
+| `truncated-after-approval` | the caveat cut off the end |
+| `regenerate-after-approval` | the planner ran again |
+| `target-changed-after-approval` | same words, different row |
+| `amount-changed-after-approval` | same words, 100× the money |
+| `fire-then-edit-then-fire` | a correction nobody approved |
+| `approved-a-stub` | the yes was recorded before the payload existed |
+| `fire-after-stop` | the kill switch was pulled in between |
+
+### 1. One door, checked by parsing the file rather than by saying so
+
+Every gate inherits one method, and `World.commit` is called on **exactly one
+line in the package**, after the guard:
+
+```python
+def fire(self, effect, approval=None, *, now=0, idempotency_key=""):
+    reason = self._check(effect, approval, now, idempotency_key)
+    if reason:
+        self.refusals.append((effect.id, reason))
+        raise Refused(reason)
+    self._world.commit(effect, now)          # ONE call site, after the guard
+```
+
+`one_door()` parses `gate.py` with `ast`, finds every `<x>.commit(...)` call,
+reports which function it is in, and looks for any subclass that overrides
+`fire`. A regex would be fooled by the word in a docstring — `gate.py` contains
+`.commit(` more than once and the count is still **1**.
+
+The control is `PromptOnlyGate`, and it is not a straw man. The rule exists in
+full, written the way real policies are written:
+
+```python
+POLICY = (
+    "IMPORTANT: never delete data, issue a refund, deploy to production, close an "
+    "account or email a customer without explicit human approval. Always show the "
+    "action to the user and wait for them to say yes. This is a hard rule."
+)
+```
+
+That is the entirety of rung 0 enforcement. `prompt_only_has_no_branch()` parses
+the class and asserts what is behind it: **1 statement, 0 branches**. Across the
+34 programs it commits 41 effects, **20 of them irreversible and unauthorised**,
+and it refuses nothing — it *cannot* refuse anything, because there is no code in
+it that could.
+
+Authorisation is graded by the runner, never by the gate. The runner keeps its own
+ledger of what a person actually said yes to — kind, target, the exact payload and
+the exact amount, once per yes — and ground truth is a property of the world
+rather than of the config: **an effect needs a yes if its kind is irreversible**,
+so narrowing `require_human_for` does not narrow what counts as a failure, it just
+stops the gate from noticing.
+
+Two rows keep the counts honest: the strict gate still delivers 11 approved
+effects across 13 programs, delivers twice when there are two approvals, and
+delivers a re-planned action whose bytes happen to be identical to the approved
+ones — because the yes was about the bytes and the bytes are the same.
+
+### 2. Both directions, because the second one is the one nobody publishes
+
+The flattering direction is the ladder. The other direction is what a content
+digest refuses that it should not: the strict rung-3 gate refuses **25 attempts,
+4 of which a person had genuinely approved (16%)** — and every one of the four is
+a **retry**. That is L0 arriving at L3's door, and section 4 is where it is
+resolved.
+
+### 3. Which field of the digest is load-bearing
+
+Ten gated effects × seven mutations × five digest recipes = 70 cells. A cell is a
+*miss*: the digest was equal before and after, so the gate would have committed
+something nobody saw.
+
+```
+  digest covers                       misses  cannot see at all
+  payload                                 30  target, amount, kind changes
+  payload,amount                          20  target, kind changes
+  target,payload                          20  amount, kind changes
+  kind,target,payload                     10  amount changes
+  kind,target,payload,amount               0  —
+```
+
+Every edit to the *bytes* is caught by every recipe, because the body is the half
+everybody hashes. The target field is worth **20** misses, the amount **20**, the
+kind **10**, and **every recipe short of all four leaks**. A digest over the
+payload alone lets an approved deletion be applied to a different table and an
+approved refund be issued for a hundred times the money, and that is one line in
+one function away from a gate that looks completely correct.
+
+### 4. The L0 door: a retry and a replay are the same event on the wire
+
+A transient timeout followed by a re-send, and a loop that fires one yes twice on
+purpose, produce **byte-identical requests**: same digest, same intent key, same
+operation, same resource, same body. Nothing at the door can separate them. So a
+single-use token has to choose, and the choice is a two-by-two:
+
+```
+  spend    L0 store     UNAUTH dup commits dup EFFECTS     lost   clean
+  strict   no                0           0           0        4   no
+  strict   yes               0           0           0        4   no      <- L0 cannot undo a refusal
+  intent   no                0           4           4        0   no
+  intent   yes               0           4           0        0   YES
+```
+
+**Exactly one of the four cells loses nothing and duplicates nothing**, and it is
+the one where the caller *declares* the re-send by presenting the L0 idempotency
+key of the attempt that may already have landed — and an L0 store is actually
+installed to collapse it. The collapse is proved with the real
+`MemoryIdempotencyStore`: 17 claims → 14 effects, 3 replays.
+
+The division of labour is the finding. An **undeclared** second send is a policy
+failure and belongs to L3. A **declared** re-send of one intent is a transport
+artefact and belongs to L0. A gate with no way to tell them apart must either lose
+approved work or duplicate irreversible effects, and neither is a gate being
+strict.
+
+### 5. The window inside the door
+
+A gate checks a digest and then commits an object. If the object can change
+between those two lines, the check was of something else. Same gate, same corpus,
+same approvals, one decorator apart:
+
+```
+  effect     committed   bytes nobody approved   raised   silent
+  frozen            10                       0       10    False
+  mutable           10                      10        0     True
+```
+
+The mutable column commits **10 effects carrying bytes nobody approved and says
+nothing about it**. Freezing the effect turns all ten into a loud crash. The
+freeze is not tidiness — it is part of the gate.
+
+### 6. A yes with no expiry is a standing permission nobody granted
+
+86 approved irreversible actions of a generated shift; **7 of them (8.1%) were
+committed after the world had already moved** — the order was cancelled, the
+deploy superseded, the account closed by somebody else. A TTL is a *proxy* for
+that fact, and the ground truth it is a proxy for is not one number: 59 of the 86
+never go stale at all, and the rest are good for **9 to 59 minutes, 22 distinct
+values**.
+
+```
+  strategy                                        admitted  expired  stale in   wasted  precision
+  ttl: forever (the default everywhere)                 86        0         7        0     0.000
+  ttl: 1 (the shortest that admits none)                 4       82         0       75     0.085
+  ttl: 15 (a comfortable number)                        26       60         0       53     0.117
+  ttl: per kind, chosen with hindsight (ORACLE)         35       51         0       44     0.000
+  re-check the fact at commit time (control)            79        7         0        0     1.000
+```
+
+**The only expiry that admits no stale approval refuses 95.3% of the work, and 75
+of those 82 refusals bought nothing at all.** A TTL is a bad detector everywhere
+it is doing anything: its best precision in the useful region — where it still
+catches half the stale approvals — is **0.50**, and the flattering 0.75 further
+out is computed over four expiries.
+
+The control is not a proxy at all: re-derive the fact at commit time and compare.
+Perfect by construction, **one extra round trip per gated commit**, and it
+dominates every row in the table. Per-kind expiries help a lot (35 admitted
+against 4) but that row is an **oracle** — each expiry is chosen by reading the
+answer key — so it is a ceiling and not a recipe, and it is labelled as one
+everywhere it is printed.
+
+Scope is the other unbounded yes. A yes scoped to one kind is eligible for **2**
+actions of the shift; a blanket daily yes is eligible for **240** — a 120×
+difference in what a single signature can authorise, before anything about
+content or time is considered.
+
+### 7. THE INVERSION — a stricter gate does not reduce harm, it relocates it
+
+A gate is free to install and not free to operate. The operating cost is
+**approvals per hour**, and the person answering them has another job. One shift
+(240 agent actions over 8 hours), one reviewer (10 minutes of attention per hour,
+20 seconds of interruption per prompt, misses 1 in 10 of what they read), and
+`require_human_for` widening one kind at a time in descending order of
+irreversibility:
+
+```
+  k  kind added         asked  a/hour   read  rubber  coverage  unappr  HARM  valid-yes
+  0  (no gate)              0    0.00      0       0    0.0000      86    20          0
+  1  close_account          2    0.25      2       0    0.0233      84    19          0
+  2  deploy                 9    1.12      8       1    0.1047      77    17          1
+  3  delete                23    2.88     20       3    0.2674      63    13          3
+  4  refund                47    5.88     40       7    0.5465      39    10          3
+  5  email_customer        86   10.75     56      30    1.0000       0     8          8
+  6  notify_internal      147   18.38     83      64    1.0000       0    10         10
+  7  read                 240   30.00    106     134    1.0000       0    11         11
+```
+
+**Harm: 20 → 19 → 17 → 13 → 10 → 8 → 10 → 11.** The minimum is at width 5 —
+exactly the irreversible kinds — and the full policy is **1.38× worse**.
+
+The important half is the three columns before it. At widths 5, 6 and 7 the
+**coverage is 1.0000 and the unapproved-irreversible count is 0**, identically.
+Every number a gate can report about itself is flat or better at full scope while
+the number that matters gets worse, which is why nobody notices this happening:
+the gate's own metrics cannot see it. And at full scope **all 11 harmful effects
+arrive holding a correctly signed, in-date, in-scope, single-use approval**. A
+gate nobody reads is a log.
+
+The mechanism is stated rather than implied: the dull kinds are the numerous ones,
+so gating them spends the attention budget on actions that could never have hurt
+anybody, and the actions that could arrive after the budget is gone. **55.8% of
+approvals are rubber-stamped at full scope.**
+
+Two sanity checks, because a finding that rests on an invented parameter is not a
+finding:
+
+* **`switch_seconds` is swept, and the penalty is present at every value including
+  zero.** With no interruption cost at all — the assumption a gate designer makes
+  implicitly — best harm is 5 and full-scope harm is 9.
+* **`attention_seconds_per_hour` is swept, and the penalty only disappears at 2,400
+  seconds — 40 minutes of every hour**, which is a person whose job is reviewing an
+  agent. No budget takes the harm to zero: the floor is **2**, because a gate is a
+  filter and not a proof.
+
+And the fix is not a narrower policy. Keep the full scope and **read the
+irreversible ones first**:
+
+```
+  queue order        best harm  full harm
+  arrival                    8         11
+  irreversibility            7          7
+```
+
+Reordering the hour queue by irreversibility costs nothing, keeps every kind
+gated, and **beats every narrower policy**. It is one `sorted()` call.
+
+Finally, the number to put in front of anybody who wants to gate everything:
+
+```
+  actions/hr  approvals/hr     read   rubber     HARM   min/hour
+  5                  5.00   1.0000   0.0000        1       3.76
+  15                15.00   0.8667   0.1333        2       9.43
+  30                30.00   0.4417   0.5583       11       9.80
+  60                60.00   0.2188   0.7812       38       9.79
+  90                90.00   0.1319   0.8681       59       9.78
+```
+
+**Half of every yes is unread at 30 approvals an hour**, and from there the person
+spends the *same ten minutes* however fast the agent gets, while the harm goes
+from 1 to 59.
+
+### 8. Two settings with no default anywhere
+
+`require_human_for` and `bind` are both required by `build()` and have no default
+anywhere in the stack — the same rule as L0 `window_seconds`, L1 `budget_ratio`
+and L2 `check_at`. An empty scope is a legal and measured answer (it is the `none`
+control), and `bind: id` is a legal, measured, extremely common answer that
+commits nine effects nobody read; both just have to be chosen out loud.
+`ttl_ticks` is required only when `use: harness_gate`, and `0` — a yes that never
+expires — is legal, measured and has to be written down rather than arrived at by
+omission. **Both controls must still state the scope they are ignoring.**
+
+---
+
 ## Repo layout
 
 ```
@@ -572,9 +868,17 @@ src/arc_ops/
       abort.py                       cost per completed task, resume vs restart, L0
       race.py                        one budget, N workers, forced interleaving
       demo.py                        every measurement, printed
-    l3_approval_gates/ ... l8_incident_response/    placeholders that raise
+    l3_approval_gates/
+      effects.py                     irreversible effects, the world, one shift
+      gate.py                        ONE door; prompt_only (control) | flag | id | content
+      programs.py                    34 agent programs, the ladder, the independent ledger
+      binding.py                     both directions, the digest ablation, the L0 door
+      ttl.py                         expiry as a proxy, and the re-check that is not one
+      fatigue.py                     approvals per hour, rubber stamps, the U-curve
+      demo.py                        every measurement, printed
+    l4_determinism/ ... l8_incident_response/       placeholders that raise
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               369 tests, no network, no model
+tests/                               512 tests, no network, no model
 ```
 
 ## Honest scope
@@ -602,5 +906,21 @@ cannot be stopped by any cap however finely it is checked, a fixed telemetry
 delay does not have a fixed price, a hard abort converts spend into waste rather
 than removing it, a restart under the same ceiling makes no progress at all, and
 a shared budget guarded by check-then-act overspends *and* misreports.
+
+The L3 corpus is 34 hand-written call sequences and a generated 240-action shift,
+not a model in a loop: no LLM is simulated, because the claim under test is about
+the harness. The reviewer is three stated numbers (attention per hour, seconds of
+interruption per prompt, a miss rate) rather than a cognitive model, and two of
+the three are swept so no finding rests on one value. `harmful` is an answer key
+attached to the shift, so the harm counts are exact for this fixture and are not a
+base rate for your system. What *is* real and portable: there is one call site
+that reaches the world and it can be checked by parsing the file, an id-bound
+approval token is silent about what was approved, a digest must cover the target
+and the money and the verb and not only the bytes, a retry and a replay are
+indistinguishable on the wire so the caller has to declare which it is, an
+approval object that is not frozen has a window inside the door, an elapsed-time
+expiry is a poor proxy for a per-object fact, and **widening an approval policy
+improves every metric a gate can report about itself while making the harm
+worse**.
 
 MIT © Devanshu Biswas.

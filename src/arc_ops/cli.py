@@ -12,6 +12,8 @@ from .levels.l0_idempotency.demo import main as l0_demo
 from .levels.l1_retry_budgets.demo import main as l1_demo
 from .levels.l2_cost_caps.demo import main as l2_demo
 from .levels.l2_cost_caps.run import REFERENCE_RUN
+from .levels.l3_approval_gates.demo import main as l3_demo
+from .levels.l3_approval_gates.gate import one_door
 from .registry import LEVELS, build
 
 
@@ -35,6 +37,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l0", help="run every L0 measurement")
     sub.add_parser("l1", help="run every L1 measurement")
     sub.add_parser("l2", help="run every L2 measurement")
+    sub.add_parser("l3", help="run every L3 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -57,6 +60,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               "has started"
               % (cost.max_cost_cents, cost.check_at, cost.max_cost_cents,
                  REFERENCE_RUN.largest_unit))
+        gate = build(3, cfg)
+        print("l3 policy -> %s" % gate.as_dict())
+        door = one_door()
+        print("l3 rung %d binds %s; %d line in the package reaches the world, in %s(), "
+              "and %d irreversible kind(s) are not covered by this policy"
+              % (gate.rung, ", ".join(gate.gate_class.BINDS) or "nothing",
+                 door["commit_call_sites"], ", ".join(door["in_functions"]),
+                 len(gate.uncovered_kinds())))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -64,6 +75,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l1_demo()
     if args.command == "l2":
         return l2_demo()
+    if args.command == "l3":
+        return l3_demo()
     parser.print_help()
     return 1
 

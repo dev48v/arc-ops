@@ -1,6 +1,6 @@
 # Arc Ops -- one line per level says which implementation is wired.
 #
-# Nine levels. L0-L2 are built; L3-L8 are declared here on purpose so the shape of
+# Nine levels. L0-L3 are built; L4-L8 are declared here on purpose so the shape of
 # the finished thing is visible from day one, and so `arc-ops levels` can list
 # them. Selecting an unbuilt level raises LevelNotBuilt rather than quietly
 # doing nothing -- silence is the failure mode this whole series exists to
@@ -110,13 +110,62 @@ l2_cost_caps:
     concurrency: atomic
 
 # ---------------------------------------------------------------------------
-# L3 -- Approval gates       PLANNED
+# L3 -- Approval gates       BUILT
 #   harness_gate (default) | prompt_only | none
+#
+# TWO controls live here, both selectable on purpose. `prompt_only` is the rule
+# as a system prompt with no branch behind it -- a real policy, written the way
+# real policies are written -- and `none` has no gate and no policy at all. The
+# repo will happily run the same 34 agent programs through both and show you the
+# effects that reached the world, because that is the only way the gate is proved
+# to be doing something.
 # ---------------------------------------------------------------------------
 l3_approval_gates:
   use: harness_gate
   settings:
-    require_human_for: [delete, refund, deploy, email_customer]
+    # No default. This IS the policy, and an empty list is a legal and measured
+    # answer (it is the `none` control), but it has to be written down: a library
+    # that picks which of your actions need a person has decided on your behalf
+    # which ones do not. Anything irreversible and missing from this list is
+    # graded as unauthorised whatever the config claims.
+    #
+    # 🔴 Widening this is NOT monotonically safer. Adding the two REVERSIBLE
+    # kinds (notify_internal, read) leaves coverage at 1.00 and unapproved
+    # effects at 0 -- every number the gate can report -- and moves harm from
+    # 8 to 11, because the dull kinds are the numerous ones and they spend the
+    # reviewer attention before the dangerous ones arrive.
+    require_human_for: [close_account, deploy, delete, refund, email_customer]
+    # No default either. flag | id | content. What the yes is attached to.
+    # `id` is a valid, measured, extremely common answer -- it is the signed
+    # token almost every agent framework ships -- and on the 34 programs it
+    # commits 9 effects nobody read. It has to be chosen out loud because it
+    # decides whether the bytes that leave are the bytes somebody saw.
+    bind: content
+    # Minutes. Required when use = harness_gate. 0 means the yes never expires,
+    # which is what every approval token in the wild does, and it is a standing
+    # permission that should be granted on purpose rather than by omission.
+    # Measured both ways: the shortest expiry admitting no stale approval refuses
+    # 95.3% of the work, and 75 of those 82 refusals bought nothing.
+    ttl_ticks: 15
+    # strict | intent. What a SECOND commit under one yes means. `strict` refuses
+    # it, which also refuses the 4 legitimate retries in the corpus. `intent`
+    # admits it only when the caller declares the re-send with the L0 idempotency
+    # key of the attempt that may already have landed -- which is the one cell of
+    # the two-by-two that loses nothing and duplicates nothing, and it needs L0
+    # to actually be installed.
+    replay: intent
+    single_use: true
+    # The reviewer. A gate is free to install and not free to operate, and these
+    # three numbers are the operating cost. 600 seconds is ten minutes of every
+    # hour; the budget that removes the widening penalty is 2400, which is a
+    # full-time reviewer.
+    attention_seconds_per_hour: 600
+    switch_seconds: 20
+    # arrival | irreversibility. Reordering the queue by irreversibility costs
+    # nothing, keeps the full scope, and beats every narrower policy: harm 11 -> 7.
+    queue_order: irreversibility
+    # A careful reader still misses some. A gate is a filter, not a proof.
+    miss_pct: 10
 
 # ---------------------------------------------------------------------------
 # L4 -- Determinism & replay PLANNED
