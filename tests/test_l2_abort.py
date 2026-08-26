@@ -24,15 +24,15 @@ FLEET = make_fleet()
 def test_the_control_completes_everything_and_wastes_nothing():
     control = fleet_under_cap(FLEET, cap=None)
     assert control.completed == 200
-    assert control.spend == 209244
+    assert control.spend == 205541
     assert control.wasted == 0
-    assert control.cost_per_completed == pytest.approx(1046.22, abs=0.01)
+    assert control.cost_per_completed == pytest.approx(1027.71, abs=0.01)
 
 
 def test_a_tight_cap_spends_ninety_per_cent_of_its_money_on_nothing():
     outcome = fleet_under_cap(FLEET, cap=400)
-    assert outcome.completed == 24
-    assert outcome.wasted == 84520
+    assert outcome.completed == 22
+    assert outcome.wasted == 84152
     assert outcome.waste_share > 0.89
 
 
@@ -45,9 +45,9 @@ def test_the_cap_makes_cost_per_delivered_task_worse_at_every_ceiling_that_bites
     assert swept["worst_cap"] == 400
 
 
-def test_the_worst_ceiling_is_almost_four_times_the_control_per_delivered_task():
+def test_the_worst_ceiling_is_more_than_four_times_the_control_per_delivered_task():
     row = [r for r in sweep_fleet_caps(fleet=FLEET)["rows"] if r["cap"] == 400][0]
-    assert row["cost_per_completed"] == pytest.approx(3917.96, abs=0.01)
+    assert row["cost_per_completed"] == pytest.approx(4204.14, abs=0.01)
     assert row["cpc_vs_control"] > 3.7
 
 
@@ -83,14 +83,14 @@ def test_the_recovery_modes_are_the_three_things_you_can_do():
 def test_dropping_the_run_keeps_the_whole_bill_and_delivers_nothing():
     rows = {r["mode"]: r for r in compare_recovery(cap=1200, fleet=FLEET)["rows"]}
     assert rows["drop"]["completed"] == 0
-    assert rows["drop"]["wasted"] == 74327
+    assert rows["drop"]["wasted"] == 71029
 
 
 def test_restarting_under_the_same_ceiling_never_finishes_anything():
     rows = {r["mode"]: r for r in compare_recovery(cap=1200, fleet=FLEET)["rows"]}
     assert rows["restart"]["completed"] == 0
-    assert rows["restart"]["never_completes"] == 58
-    assert rows["restart"]["spend"] == 891924
+    assert rows["restart"]["never_completes"] == 55
+    assert rows["restart"]["spend"] == 852348
 
 
 def test_every_restart_attempt_bills_the_identical_amount():
@@ -104,9 +104,9 @@ def test_every_restart_attempt_bills_the_identical_amount():
 
 def test_resuming_from_a_checkpoint_finishes_all_of_them():
     rows = {r["mode"]: r for r in compare_recovery(cap=1200, fleet=FLEET)["rows"]}
-    assert rows["resume"]["completed"] == 58
+    assert rows["resume"]["completed"] == 55
     assert rows["resume"]["stuck"] == 0
-    assert rows["resume"]["spend"] == 102198
+    assert rows["resume"]["spend"] == 94838
 
 
 def test_resume_costs_less_than_restart_by_almost_an_order_of_magnitude():
@@ -153,10 +153,10 @@ def test_some_runs_cannot_be_brought_under_the_ceiling_by_any_strategy():
 
 def test_the_checkpoint_breakeven_is_solved_not_guessed():
     b = checkpoint_breakeven(fleet=FLEET)
-    assert b["aborted_runs"] == 58
-    assert b["checkpoints_written"] == 408
-    assert b["exact_breakeven"] == 164
-    assert b["give_up_total"] == 169168
+    assert b["aborted_runs"] == 55
+    assert b["checkpoints_written"] == 384
+    assert b["exact_breakeven"] == 167
+    assert b["give_up_total"] == 159119
 
 
 def test_resume_stops_paying_once_a_checkpoint_costs_more_than_the_work_it_saves():
@@ -182,22 +182,22 @@ def test_restart_is_never_the_answer_at_any_overhead():
 # ------------------------------------------------------------- the L0 door
 def test_a_restart_re_commits_every_effect_it_already_committed():
     score = replay_effects(cap=1200, mode="restart", guarded=False, fleet=FLEET)
-    assert score.duplicate_effects == 259
-    assert score.duplicate_cents == 662900
+    assert score.duplicate_effects == 247
+    assert score.duplicate_cents == 680000
     assert score.overcharge_cents == score.intended_cents
 
 
 def test_a_resume_only_re_commits_the_step_that_was_in_flight():
     score = replay_effects(cap=1200, mode="resume", guarded=False, fleet=FLEET)
-    assert score.duplicate_effects == 18
-    assert score.duplicate_cents == 44900
-    assert score.replayed_calls == 49
+    assert score.duplicate_effects == 19
+    assert score.duplicate_cents == 59100
+    assert score.replayed_calls == 40
 
 
-def test_checkpointing_cuts_the_duplicate_money_by_ninety_three_per_cent_and_not_to_zero():
+def test_checkpointing_cuts_the_duplicate_money_by_ninety_one_per_cent_and_not_to_zero():
     m = replay_matrix(fleet=FLEET)
     cut = 1 - m["resume_unkeyed"]["duplicate_cents"] / m["restart_unkeyed"]["duplicate_cents"]
-    assert cut > 0.93
+    assert cut > 0.91
     assert m["resume_unkeyed"]["duplicate_cents"] > 0
 
 

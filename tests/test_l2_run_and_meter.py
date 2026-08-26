@@ -83,7 +83,7 @@ def test_the_fleet_is_reproducible_and_heavy_tailed():
     assert [r.cost for r in a] == [r.cost for r in b]
     stats = fleet_stats(make_fleet())
     assert stats["runs"] == 200
-    assert stats["total_cents"] == 209244
+    assert stats["total_cents"] == 205541
     assert stats["max_cents"] > 2 * stats["median_cents"]
 
 

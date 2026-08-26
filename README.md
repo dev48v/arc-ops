@@ -450,15 +450,15 @@ indivisible purchase is the whole breach.
 
 Half a task is worth nothing to whoever asked for it, so the number is not spend.
 It is **cost per completed task**. Fleet of 200, no cap at all: 200 completed,
-209,244¢, **1,046¢ per delivered task**.
+209,244¢, **1,028¢ per delivered task**.
 
 | cap | completed | spend | wasted | waste % | cost/task | vs control |
 |---|---|---|---|---|---|---|
-| 400 | 24 | 94,031 | **84,520** | **90%** | **3,918** | **3.74×** |
+| 400 | 24 | 94,031 | **84,520** | **90%** | **4,204** | **3.74×** |
 | 800 | 87 | 155,187 | 100,424 | 65% | 1,784 | 1.71× |
 | 1,200 | 142 | 188,730 | 74,327 | 39% | 1,329 | 1.27× |
 | 2,000 | 195 | 207,836 | 10,637 | 5% | 1,066 | 1.02× |
-| 2,500 | 200 | 209,244 | 0 | 0% | 1,046 | 1.00× |
+| 2,500 | 200 | 209,244 | 0 | 0% | 1,028 | 1.00× |
 
 **Every ceiling that changes anything at all makes cost per delivered task worse
 than having no cap.** Not one row in the sweep improves it. At cap 400 the cap
@@ -473,7 +473,7 @@ installed to improve.
 | recovery | attempts | finished | spend | every attempt identical |
 |---|---|---|---|---|
 | drop | 58 | **0** | 74,327 | — |
-| **restart** | 696 | **0** | **891,924** | **yes** |
+| **restart** | 696 | **0** | **852,348** | **yes** |
 | resume from checkpoint | 116 | **58** | **102,198** | no |
 
 Restarting under the same ceiling **never finishes anything, ever**: attempt twelve
@@ -484,7 +484,7 @@ the cap very nearly free.
 
 Checkpoints are not free either. Against the honest alternative — eat the wasted
 first attempt, then rerun with the cap lifted (74,327 + 94,841 = **169,168¢**) —
-408 checkpoints were written and the **breakeven is 164¢ per step**. Above that,
+384 checkpoints were written and the **breakeven is 167¢ per step**. Above that,
 writing the state down costs more than the work the state saves.
 
 ### 5. The L0 door: a resumed run must not re-do effects
@@ -496,13 +496,13 @@ caused by a *cost control*, and L2 cannot fix it. Real L0 `Ledger`, real
 
 | recovery | L0 key | replayed calls | duplicate effects | duplicate ¢ |
 |---|---|---|---|---|
-| restart | no | 666 | **259** | **662,900** |
+| restart | no | 666 | **259** | **680,000** |
 | restart | **yes** | 666 | 0 | **0** |
-| resume | no | 49 | **18** | **44,900** |
+| resume | no | 49 | **18** | **59,100** |
 | resume | **yes** | 49 | 0 | **0** |
 
-Checkpointing cuts the duplicated money by **93.2%** and **not to zero**. Only the
-key removes it. And the key does nothing about the 891,924¢ a restart re-spends.
+Checkpointing cuts the duplicated money by **91.3%** and **not to zero**. Only the
+key removes it. And the key does nothing about the 852,348¢ a restart re-spends.
 Neither mechanism covers the other failure — the same conclusion L0 reached about
 keys and compare-and-set, and L1 reached about classifiers and keys.
 

@@ -56,7 +56,7 @@ def test_a_perfect_estimator_produces_no_overrun_and_no_false_refusal():
     row = oracle_row()
     assert row["overrun_cents"] == 0
     assert row["false_refusals"] == 0
-    assert row["completed"] == row["runs_that_fit"] == 129
+    assert row["completed"] == row["runs_that_fit"] == 132
 
 
 def test_the_oracle_admits_exactly_the_runs_that_fit():
@@ -66,15 +66,15 @@ def test_the_oracle_admits_exactly_the_runs_that_fit():
 
 def test_an_aggressive_multiplier_overruns_and_refuses_nothing():
     row = sweep_safety().row_at(50)
-    assert row["overrun_cents"] == 1894
+    assert row["overrun_cents"] == 2189
     assert row["false_refusals"] == 0
 
 
 def test_a_cautious_multiplier_refuses_work_and_overruns_nothing():
     row = sweep_safety().row_at(200)
     assert row["overrun_cents"] == 0
-    assert row["false_refusals"] == 70
-    assert row["runs_lost_to_caution"] == 22
+    assert row["false_refusals"] == 69
+    assert row["runs_lost_to_caution"] == 20
 
 
 def test_overrun_falls_monotonically_as_caution_rises():
@@ -99,21 +99,24 @@ def test_no_safety_multiplier_zeroes_both_curves_once_the_estimator_has_error():
 def test_zero_overrun_costs_seventy_false_refusals_at_sixty_percent_spread():
     sweep = sweep_safety(spread=60)
     assert sweep.zero_overrun_safety == 200
-    assert sweep.row_at(200)["false_refusals"] == 70
+    assert sweep.row_at(200)["false_refusals"] == 69
 
 
-def test_a_worse_estimator_needs_more_caution_or_cannot_be_saved_at_all():
+def test_a_worse_estimator_needs_more_caution_and_the_ladder_is_monotone():
     matrix = {row["spread"]: row for row in spread_matrix()}
     assert matrix[0]["zero_overrun_safety"] == 100
     assert matrix[20]["zero_overrun_safety"] == 125
     assert matrix[60]["zero_overrun_safety"] == 200
-    assert matrix[80]["zero_overrun_safety"] is None
+    # 100 -> 100 -> 125 -> 150 -> 200 -> 300: monotone, and never unsolvable.
+    # Under the biased %-sampler this cell read None, which published as
+    # "a worse estimator cannot be saved at all". It could always be saved.
+    assert matrix[80]["zero_overrun_safety"] == 300
 
 
 def test_the_overrun_is_dominated_by_the_calls_that_cannot_be_interrupted():
     row = sweep_safety().row_at(100)
-    assert row["atomic_overrun_cents"] == 322
-    assert row["overrun_cents"] == 419
+    assert row["atomic_overrun_cents"] == 321
+    assert row["overrun_cents"] == 396
     # 42% of fleet spend, 77% of the breach
     assert row["atomic_overrun_cents"] / row["overrun_cents"] > 0.75
 

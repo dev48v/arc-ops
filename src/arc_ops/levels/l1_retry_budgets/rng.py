@@ -47,9 +47,21 @@ class Lcg:
         return self.next_int() / SCALE
 
     def next_below(self, n: int) -> int:
+        """Uniform in ``[0, n)``, taken from the HIGH bits.
+
+        Not ``% n``. This is a 31-bit LCG whose multiplier and increment are
+        both odd, so the low bit flips on every step: for any EVEN ``n``,
+        ``next_int() % n`` alternates parity 0,1,0,1 forever. A uniformity
+        test cannot see it -- at ``n = 2`` the modulo is *perfectly* uniform
+        (chi-square 0.00, exactly half and half) and perfectly predictable.
+        The defect is serial, so only a serial test finds it.
+
+        Multiplying by ``n`` and shifting reads the top of the word instead.
+        It is exact integer arithmetic, so the browser port cannot drift.
+        """
         if n <= 0:
             raise ValueError("next_below needs a positive bound")
-        return self.next_int() % n
+        return (self.next_int() * n) >> 31
 
     def clone(self) -> "Lcg":
         out = Lcg(self.seed)
