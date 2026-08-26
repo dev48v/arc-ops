@@ -30,5 +30,7 @@ jobs:
         run: python -m arc_ops.levels.l2_cost_caps.demo
       - name: the L3 demo has to run, not just import
         run: python -m arc_ops.levels.l3_approval_gates.demo
+      - name: the L4 demo has to run, not just import
+        run: python -m arc_ops.levels.l4_determinism.demo
       - name: the placeholder generator must not stub out a built level
         run: python tools/make_placeholders.py && git diff --exit-code src/arc_ops/levels

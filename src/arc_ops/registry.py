@@ -19,6 +19,7 @@ from .levels.l2_cost_caps import build as _build_l2
 from .levels.l3_approval_gates import SPEC as L3
 from .levels.l3_approval_gates import build as _build_l3
 from .levels.l4_determinism import SPEC as L4
+from .levels.l4_determinism import build as _build_l4
 from .levels.l5_sandboxing import SPEC as L5
 from .levels.l6_audit_trails import SPEC as L6
 from .levels.l7_queues import SPEC as L7
@@ -107,6 +108,16 @@ def build_l3_policy(config: Mapping[str, Any]) -> Any:
     return _build_l3(config)
 
 
+def build_l4_policy(config: Mapping[str, Any]) -> Any:
+    """Turn the ``l4_determinism`` block of the config into a live replay policy.
+
+    Thin for the same reason :func:`build_l1_policy` is: the required-setting
+    checks live next to the code that reads them, so a level cannot be wired up
+    here and validated nowhere.
+    """
+    return _build_l4(config)
+
+
 #: One entry per built level. A level that is not in here raises, which is why
 #: adding a level is a two-line change and forgetting to add it is not silent.
 BUILDERS: dict[int, Any] = {
@@ -114,6 +125,7 @@ BUILDERS: dict[int, Any] = {
     1: build_l1_policy,
     2: build_l2_policy,
     3: build_l3_policy,
+    4: build_l4_policy,
 }
 
 

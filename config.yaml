@@ -168,13 +168,64 @@ l3_approval_gates:
     miss_pct: 10
 
 # ---------------------------------------------------------------------------
-# L4 -- Determinism & replay PLANNED
+# L4 -- Determinism & replay BUILT
 #   record_replay (default) | seed_only | none
+#
+# TWO controls live here, both selectable on purpose. `seed_only` pins the model
+# seed and replays nothing -- it really does pin the model layer, it serves zero
+# calls off the tape, and it reports five of five self-checks green, because not
+# one of the five asks how many calls came off the tape. `none` runs it twice and
+# diffs. The repo will happily run all three and print the reproduction rate,
+# because that is the only way the cassette is proved to be doing something.
 # ---------------------------------------------------------------------------
 l4_determinism:
   use: record_replay
   settings:
-    cassette_dir: .arc_ops/cassettes
+    # No default. What a recorded answer is filed under: ordinal | payload |
+    # intent | intent_occurrence. Every one of them is a real shipped answer.
+    #
+    # 🔴 `ordinal` is PERFECT on the replay that recorded it -- 16 of 16 calls off
+    # the tape, nothing live, nothing wrong -- and the first time somebody inserts
+    # a step it answers 97.4% of calls with a recording made for a different one
+    # and never once says it does not know. `payload` never lies and never hits:
+    # request_id and issued_at are in the bytes, so it misses every call and is
+    # numerically identical to having no cassette at all. `intent` hits and
+    # conflates: 17 option intents in the corpus collide with another option's.
+    # `intent_occurrence` is L0's key with a counter on it, and it is the only
+    # column that both hits and tells the truth.
+    key: intent_occurrence
+    # No default either. live | strict. What happens when the tape does not have
+    # it. `live` is what almost every record/replay library does, and it is the
+    # entire reason a replay suite stays green while calling the thing it was
+    # supposed to be replaying.
+    on_miss: strict
+    # Required when use = record_replay. false is what every HTTP-level cassette
+    # gives you: it records the tool calls and not the model, so the replay
+    # re-calls the model on eight steps out of eight while reporting a full tool
+    # tape. Nothing in it prints that.
+    record_model: true
+    # The reference run. Eight steps is short for an agent and long enough that
+    # the corpus contains balanced decisive cases, clear ones and cosmetic ones.
+    steps: 8
+    # Percent of the score spread, which is the shape top-p has. 0 is an argmax --
+    # and an argmax is not determinism, because it is an argmax over numbers
+    # somebody else's kernel reduced in whatever order the batch happened to be.
+    # Measured: 10 of 11 temperatures change nothing at all, then 100 opens 14 of
+    # 24 cases at once. This knob was never the source of the problem.
+    temperature: 0
+    # The one fix available for the layer you do not own: when the margin is
+    # inside the band nobody chose, take the least irreversible option. It is a
+    # determinism fix and it is NOT a safety fix, and the level prints both
+    # columns rather than the flattering one.
+    escalate_on_tie: false
+    # How many times the same input is run before a reproduction rate is claimed.
+    # Under ten re-runs the estimate is wrong by tens of points in both
+    # directions, which is roughly what a determinism check in CI does.
+    fleet: 120
+    # v1 | v2. Two pinned versions of the same model, both fully deterministic.
+    # Swapping them changes 5 of 24 effects and makes 4 decisions newly wrong --
+    # so the pin never bought determinism, it bought a postponement.
+    model: v1
 
 # ---------------------------------------------------------------------------
 # L5 -- Sandboxing           PLANNED

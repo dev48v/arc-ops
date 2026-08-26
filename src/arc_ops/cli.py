@@ -14,6 +14,8 @@ from .levels.l2_cost_caps.demo import main as l2_demo
 from .levels.l2_cost_caps.run import REFERENCE_RUN
 from .levels.l3_approval_gates.demo import main as l3_demo
 from .levels.l3_approval_gates.gate import one_door
+from .levels.l4_determinism.demo import main as l4_demo
+from .levels.l4_determinism.entropy import one_clock
 from .registry import LEVELS, build
 
 
@@ -38,6 +40,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l1", help="run every L1 measurement")
     sub.add_parser("l2", help="run every L2 measurement")
     sub.add_parser("l3", help="run every L3 measurement")
+    sub.add_parser("l4", help="run every L4 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -68,6 +71,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               % (gate.rung, ", ".join(gate.gate_class.BINDS) or "nothing",
                  door["commit_call_sites"], ", ".join(door["in_functions"]),
                  len(gate.uncovered_kinds())))
+        replay = build(4, cfg)
+        print("l4 policy -> %s" % replay.as_dict())
+        clock = one_clock()
+        print("l4 key %r with on_miss %r; %d modules parsed, %d unsorted iterations, "
+              "%d forbidden imports, %d entropy draw sites -- and %d source(s) this "
+              "policy leaves live"
+              % (replay.key, replay.on_miss, clock["modules"],
+                 len(clock["unsorted_iterations"]), len(clock["forbidden_imports"]),
+                 clock["entropy_call_sites"], len(replay.uncovered_sources())))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -77,6 +89,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l2_demo()
     if args.command == "l3":
         return l3_demo()
+    if args.command == "l4":
+        return l4_demo()
     parser.print_help()
     return 1
 

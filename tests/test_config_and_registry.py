@@ -20,6 +20,7 @@ from arc_ops.levels.l1_retry_budgets import RetryPolicy
 from arc_ops.levels.l1_retry_budgets.budget import NoBudget, TokenBucketBudget
 from arc_ops.levels.l2_cost_caps import CostPolicy
 from arc_ops.levels.l3_approval_gates import ApprovalPolicy
+from arc_ops.levels.l4_determinism import ReplayPolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
@@ -38,12 +39,14 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_three_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1, 2, 3]
-    assert ApprovalPolicy is not None
+def test_exactly_five_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4]
+    assert ApprovalPolicy is not None and ReplayPolicy is not None
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
     assert spec_for(2).title == "Cost caps"
+    assert spec_for(3).title == "Approval gates"
+    assert spec_for(4).title == "Determinism & replay"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -136,7 +139,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [4, 5, 6, 7, 8])
+@pytest.mark.parametrize("index", [5, 6, 7, 8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -154,13 +157,14 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 5 and out.count("[built]") == 4
+    assert out.count("[planned]") == 4 and out.count("[built]") == 5
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
     assert "token_bucket" in out
     assert "110.0" in out and "400.0" in out
     assert "hard_abort" in out and "check_at" in out
+    assert "intent_occurrence" in out and "unsorted iterations" in out
 
 
 def test_the_package_declares_a_version():

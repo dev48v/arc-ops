@@ -21,7 +21,8 @@ python -m arc_ops.levels.l0_idempotency.demo   # every L0 number below, recomput
 python -m arc_ops.levels.l1_retry_budgets.demo # every L1 number below, recomputed
 python -m arc_ops.levels.l2_cost_caps.demo     # every L2 number below, recomputed
 python -m arc_ops.levels.l3_approval_gates.demo # every L3 number below, recomputed
-python -m pytest -q                            # 512 tests, no network, no model
+python -m arc_ops.levels.l4_determinism.demo   # every L4 number below, recomputed
+python -m pytest -q                            # 659 tests, no network, no model
 ```
 
 ---
@@ -34,7 +35,7 @@ python -m pytest -q                            # 512 tests, no network, no model
 | **1** | **Retry budgets** | When a dependency is failing, do my retries make it worse? | ✅ **built** |
 | **2** | **Cost caps** | Can a run be stopped mid-flight, or do I only find out on the invoice? | ✅ **built** |
 | **3** | **Approval gates** | What must never fire without a human, and where is that enforced? | ✅ **built** |
-| 4 | Determinism & replay | Can I re-run this transcript and get the same decisions? | planned |
+| **4** | **Determinism & replay** | Can I re-run this transcript and get the same decisions? | ✅ **built** |
 | 5 | Sandboxing | What can this agent reach when it is wrong? | planned |
 | 6 | Audit trails | Can I reconstruct *why it did that* from logs alone? | planned |
 | 7 | Queues & concurrency | Two agents, one resource. Who wins, and does the state survive? | planned |
@@ -46,11 +47,12 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
 arc-ops l3         # run every L3 measurement
+arc-ops l4         # run every L4 measurement
 ```
 
 ---
@@ -831,6 +833,316 @@ commits nine effects nobody read; both just have to be chosen out loud.
 `ttl_ticks` is required only when `use: harness_gate`, and `0` — a yes that never
 expires — is legal, measured and has to be written down rather than arrived at by
 omission. **Both controls must still state the scope they are ignoring.**
+
+---
+
+## L4 — Determinism & replay
+
+An approval gate can prove a person said yes to these exact bytes. It cannot tell
+you *why* the agent proposed them, or whether it would propose them again. This
+level asks, and the answer is not the one the question expects.
+
+The whole level in one sentence: **reproducibility is not a rate, it is a set.**
+
+```
+$ arc-ops l4
+
+   192 steps (24 runs x 8, each against a fleet of 60).
+   176 of them (91.67%) agree with the baseline EVERY single time.
+   16 of them (8.33%) move. They run from 0.0333 to 0.9833, mean 0.7250.
+   the number a determinism dashboard prints is the MEAN of that column: 0.9771.
+   steps within one point of it: 1.
+```
+
+A determinism harness that reports "97.7% of steps reproduce" has averaged a
+column with two clumps in it and nothing in between. There is **one** step out of
+192 anywhere near that average. The rest are either perfect or closer to coin
+flips — one of them reproduces **3.3%** of the time.
+
+Which makes "how reproducible is this agent" the wrong question. The useful
+output of a replay suite is the *list* of steps that move, and almost nobody's
+replay suite produces one.
+
+The level is a simulation on purpose, so that a divergence has exactly one cause
+and can be attributed to it. That claim is checked rather than stated:
+`one_clock()` parses every module in the package with `ast` and reports **0**
+imports of `random`/`time`/`uuid`/`secrets`/`datetime`, **0** calls to
+`time.time()` or `uuid4()`, and **0** iterations of a set or dict without a
+`sorted()` around them — the last one because the ordering family is the bug this
+level measures, so the package may not contain one.
+
+### 1. Temperature 0 removes the sampling. It does not remove the argmax.
+
+At temperature 0 a decision is an `argmax` over numbers a kernel produced, and the
+reduction order depends on what else was in the batch. Two candidates a few units
+apart are a coin flip with your name on the outcome and somebody else's hand on it.
+
+The band that is nobody's opinion is 12 units wide, and **7 of 24 cases have a
+stable margin inside it**. They are not spread evenly:
+
+| | share inside the band |
+|---|---|
+| cases where the evidence is level | **38.9%** |
+| cases where it is not | **0.0%** |
+
+A margin is small exactly when the evidence is level, and the evidence is level
+exactly on the cases somebody wanted a model for. Three of the seven flip the
+*effect* rather than the wording, and all three put an irreversible option on the
+table.
+
+The knob does not help, and it does not gradually help either. As a relative
+band — the shape top-p has — **10 of 11 temperatures change nothing at all**, then
+100 opens 14 of 24 cases at once. There is no gradient, because the evidence gap
+dominates the spread and a relative band either fits inside it or does not.
+
+### 2. THE CONTROL THAT FAILED — a flipped step is not a different run
+
+The sentence everybody writes about agent replay is that the transcript is its own
+input, so one divergence drags the rest of the run with it. Every diverged pair in
+the corpus is diffed here rather than one:
+
+```
+165 diverged pairs across 24 run ids.
+decisions changed per pair: mean 1.0000. pairs where more than one changed: 0.
+downstream steps: 624. downstream decisions that followed: 0.
+downstream PROMPTS that changed: 624 of 624 (1.0000).
+```
+
+**Zero.** And not because nothing moved — 624 downstream prompts out of 624 are
+different, in every pair. The context changed and the decision did not follow,
+because a changed context is worth at most three units on each score and the steps
+that survive are the ones whose margin was never that narrow.
+
+The claim is kept and reported as the null it turned out to be. The exponential
+model it implies is printed next to what actually happened, and the measured curve
+is above the prediction as often as below it.
+
+### 3. The detector you would build, scored against the set
+
+If reproducibility is a set of steps, build a detector: flag the decisions whose
+margin is inside the band. One pass, no fleet, free.
+
+| | |
+|---|---|
+| flagged | 56 of 192 |
+| steps that actually move | 16 |
+| **false negatives** | **0** |
+| recall | **1.0000** |
+| precision | 0.2857 |
+
+It misses nothing and over-flags by 2.5x. That is the trade written out rather
+than the half of it that sells: a cheap, sound over-approximation, and you will be
+looking at 56 steps to find 16.
+
+### 4. Where it comes from — and three kinds of silent
+
+Ten named sources, one live at a time, 960 runs each. Three columns, because a
+source can be silent in one and loud in the next:
+
+| source | layer | yours | divergence | transcript | wire |
+|---|---|---|---|---|---|
+| `numeric_tie` | model | **no** | **0.1306** | 0.8271 | 0.8885 |
+| `dict_order` | harness | yes | 0.1089 | 0.0250 | 0.8615 |
+| `unseeded_rng` | harness | yes | 0.1086 | 0.0250 | 0.8281 |
+| `set_order` | harness | yes | 0.1086 | 0.0250 | 0.9094 |
+| `wall_clock` | harness | yes | 0.0976 | 0.0250 | 0.0250 |
+| `arrival_order` | transport | yes | 0.0976 | 0.0260 | 0.9219 |
+| `tie_break_order` | harness | yes | 0.0638 | 0.0750 | 0.9344 |
+| `retry_duplicate` | transport | yes | 0.0621 | 0.0490 | 0.9583 |
+| `sampling` | model | no | 0.0212 | 0.9771 | 0.9771 |
+| `request_id` | harness | yes | **0.0000** | **1.0000** | **0.0250** |
+
+Two rows are worth reading before the totals.
+
+**The worst single source is one nobody owns.** `numeric_tie` beats every harness
+bug on the table. The largest identifiable cause of disagreement is the argmax.
+
+**`request_id` changes no decision, does not put one character in the transcript,
+and changes 97.5% of the outgoing payloads.** That is the entire reason a
+payload-keyed cassette misses every call it ever makes — and it is invisible in
+both of the columns anybody looks at.
+
+`sampling` is not zero either, at temperature 0, where the band is zero wide. Two
+options can land on exactly the same reduced score, and then the argmax is a tie
+and the sampler picks. Temperature 0 does not switch the sampler off. It narrows
+the door it comes through.
+
+### 5. THE INVERSION — `sorted()` makes it worse on more inputs than it helps
+
+Freeze everything you own and the divergence goes from **0.1701 to 0.1324**: you
+own **22.2%** of it, the model has the other **77.8%**. That is the level's
+headline subtraction, and it is not the interesting part.
+
+The interesting part is what happens when the same fixes are scored **per input**
+instead of in total:
+
+| fix | worse on | better on | unchanged | mean delta | worst input |
+|---|---|---|---|---|---|
+| freeze the clock | 9 | 6 | 9 | −0.0037 | −0.1469 |
+| + seed the rng | 7 | 7 | 10 | +0.0129 | −0.0588 |
+| **+ `sorted()` x3** | **11** | **3** | 10 | **−0.0247** | **−0.1802** |
+| + derive the request id | **0** | **0** | **24** | 0.0000 | 0.0000 |
+| + the transport | 4 | **10** | 10 | **+0.0551** | −0.3435 |
+
+`sorted()` on the retrieved set is *the* canonical determinism fix. It is in every
+write-up on this subject, it is three lines, and on this corpus it makes the agent
+**less** reproducible on 11 of 24 inputs and more reproducible on 3.
+
+The mechanism is not mysterious once the level is read in order. A decision moves
+only when its margin sits inside the band nobody chose, and the margin includes the
+prompt — so it is a function of the string you built. A prompt that moves is a
+margin that moves, and a margin that moves is *sometimes* pushed out of the band.
+Freeze the prompt and the margin freezes too. If it froze inside the band, that
+decision is now a coin flip on **every** run instead of on some of them.
+
+Determinism of the input does not buy determinism of the output, because the output
+is an argmax over a band the input does not reach.
+
+Three of the five fixes hurt more inputs than they help. One of them —
+`+ derive the request id` — changes reproducibility on **no input at all**, and is
+simultaneously the single fix without which a payload-keyed cassette cannot hit.
+The only net win is `+ the transport`: an idempotency key and a declared merge
+order, which is L0 arriving at L4's door.
+
+### 6. A handful of re-runs is not evidence
+
+| re-runs | reported reproduction |
+|---|---|
+| 2 | 0.5000 |
+| 3 | 0.3333 |
+| **5** | **0.6000** |
+| **10** | **0.6000** |
+| 20 | 0.4000 |
+| 80 | 0.3375 |
+| 200 | **0.3250** |
+
+Five and ten re-runs report nearly double the settled rate. Every small fleet
+overstates, the curve is not monotone, and it only stays within two points from
+**80** re-runs on. Three re-runs happens to land within 0.008 of the truth — by
+luck, and it would have been wrong at five.
+
+Re-running an agent three times and calling it stable is roughly what a
+determinism check in CI does.
+
+### 7. The cassette, and the day somebody edits the harness
+
+Four key recipes, two miss policies. Replayed against **the code that recorded
+them**, three of the four keys look fine and four of the eight cells are clean.
+That is the trap: a cassette is only ever exercised against a harness that has not
+changed, on the day it was recorded, and on that test an ordinal key is perfect.
+
+So the same table is run after the two edits that always happen, neither of which
+changes a single decision — somebody inserted a step at the front, and somebody
+added a field to the outgoing request:
+
+| key | after an inserted step | after a no-op field |
+|---|---|---|
+| `ordinal` | 16 of 16 off the tape, **15 recorded for a different call**, **0 live** | fine |
+| `payload` | 6 off the tape, 10 live | tool tape **8 → 0**, model tape untouched |
+| `intent` | 14 off the tape, 14 wrong | 1 wrong even with no drift |
+| `intent_occurrence` | 6 off the tape, **10 live** | fine |
+
+**Clean cells after an inserted step: zero.** No key survives it. They differ only
+in whether they tell you.
+
+Over 60 drifted replays per key:
+
+| key | served from tape | called live | recorded for something else | lie rate | replays whose decisions were wrong |
+|---|---|---|---|---|---|
+| `ordinal` | 960 | **0** | 935 | **0.9740** | **15** |
+| `payload` | 432 | 528 | 422 | 0.9769 | 0 |
+| `intent` | 880 | 80 | 870 | 0.9886 | **13** |
+| `intent_occurrence` | 412 | **548** | 402 | 0.9757 | 0 |
+
+An ordinal tape answers **every single call** and never once admits it does not
+know. A payload tape goes quiet and loud: a field that changes no behaviour at all
+takes its tool tape from 8 to 0 and leaves its model tape at 8 — it fails, which is
+survivable. Two of the four keys change what the agent decided; two do not.
+
+### 8. What a cassette records, and what it re-calls
+
+A replay that re-calls the model is not a replay. It is a second run that happens
+to load a file first, and nothing in the harness prints how many calls came off
+the tape.
+
+**Every HTTP-level cassette re-calls the model on 8 steps out of 8**, for every
+key, while reporting a full tool tape.
+
+And the ladder that makes a payload key work is L0's volatile-field list:
+
+```
+frozen                      tool tape  model tape
+nothing frozen                      0           0
++ request_id                        0           0
++ wall_clock                        8           0
++ the ordering family               7           0
++ the transport                     7           0
++ the cache-buster                  8           8
+```
+
+The tool tape is full at rung 3. The **model** tape has zero entries until rung 6,
+because the prompt still carries a cache-busting nonce somebody added so an eval
+would stop looking suspiciously fast. A payload key with `request_id`, `issued_at`
+and `attempt` removed *is* an intent key.
+
+Even the clean key is not perfect, and the level prints it rather than looking
+away: it canonicalises the prompt, so it cannot see which `doc_limit` of the
+documents were actually shown, and **7 of 8** model answers came off the tape
+having been decided about a different document window.
+
+### 9. THE CONTROLS
+
+```
+use               replays   reproduced   calls off the tape   self-checks passed
+none                  960       0.8219                    0               5 of 5
+seed_only             960       0.8365                    0               5 of 5
+record_replay         960       1.0000                15360               5 of 5
+```
+
+`seed_only` is the L4 shape of `charge_without_key`. It pins the model seed — and
+it really does pin the model layer, both of its sources — and it replays nothing.
+It buys **1.46 percentage points** over having no replay at all, and it reports
+**five of five** self-checks green, because not one of the five checks a replay
+harness runs on itself asks how many calls came off the tape.
+
+The pin is not the win it looks like from the other direction either. Swapping the
+two pinned model versions, with no entropy live anywhere and both models fully
+deterministic, changes **10 of 24 options and 5 effects**, all five of them
+irreversible, and makes 4 decisions newly wrong. The pin never bought determinism.
+It bought not having to look yet.
+
+### 10. The only fix for a layer you do not own, and both of its columns
+
+You cannot make the argmax deterministic. You can make the *harness* refuse to
+depend on it: when the margin is inside the band nobody chose, take the least
+irreversible option. One branch, and it is sold everywhere as two things at once.
+
+It is one of them:
+
+| | before | after |
+|---|---|---|
+| pair agreement | 0.8299 | **0.8546** (+0.0248) |
+| harm steps | 977 | **971** (6 removed, **0.61%**) |
+
+A determinism fix. Not a safety fix. It reads its trigger off the *noisy* scores,
+so whether it fires is itself subject to the entropy it was meant to defend
+against — it moves the coin flip from *which option* to *whether the rule applies*.
+
+### 11. Two settings with no default anywhere
+
+`key` and `on_miss` are both required, in the controls too.
+
+`key` decides what a recorded answer is filed under, and `ordinal` is a real,
+shipped, extremely common answer that is perfect on the replay that recorded it.
+A default here would be this project deciding, on your behalf, whether your replay
+suite fails loudly or lies quietly.
+
+`on_miss` decides what happens when the tape does not have it. `live` is what
+almost every record/replay library does, and it is the entire reason a replay
+suite stays green while calling the thing it was supposed to be replaying.
+
+`record_model` is required whenever the level is actually replaying, for the same
+reason L2 requires `estimate_safety` when it enforces.
 
 ---
 
