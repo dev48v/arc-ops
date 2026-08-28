@@ -19,7 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LEVELS_DIR = os.path.join(HERE, "..", "src", "arc_ops", "levels")
 
 #: Levels that are implemented. Refuse to generate over these.
-BUILT = frozenset({0, 1, 2, 3, 4})
+BUILT = frozenset({0, 1, 2, 3, 4, 5})
 
 # index, slug, title, question, teaser, control, options, default
 TABLE = [

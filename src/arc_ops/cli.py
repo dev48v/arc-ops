@@ -16,6 +16,8 @@ from .levels.l3_approval_gates.demo import main as l3_demo
 from .levels.l3_approval_gates.gate import one_door
 from .levels.l4_determinism.demo import main as l4_demo
 from .levels.l4_determinism.entropy import one_clock
+from .levels.l5_sandboxing.demo import main as l5_demo
+from .levels.l5_sandboxing.policy import one_boundary
 from .registry import LEVELS, build
 
 
@@ -41,6 +43,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l2", help="run every L2 measurement")
     sub.add_parser("l3", help="run every L3 measurement")
     sub.add_parser("l4", help="run every L4 measurement")
+    sub.add_parser("l5", help="run every L5 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -80,6 +83,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
               % (replay.key, replay.on_miss, clock["modules"],
                  len(clock["unsorted_iterations"]), len(clock["forbidden_imports"]),
                  clock["entropy_call_sites"], len(replay.uncovered_sources())))
+        jail = build(5, cfg)
+        print("l5 policy -> %s" % jail.as_dict())
+        boundary = one_boundary()
+        print("l5 allow-list %d bounds %d resources (%+d beyond it, %d unsandboxed "
+              "deputies inside); %d modules parsed, %d call site(s) on World.touch in "
+              "%s, %d forbidden imports, %d unsorted iterations"
+              % (len(jail.allowed()), len(jail.reachable()), jail.understated_by(),
+                 len(jail.uncovered_deputies()), boundary["modules"],
+                 len(boundary["door_call_sites"]), ", ".join(boundary["door_functions"]),
+                 len(boundary["forbidden_imports"]),
+                 len(boundary["unsorted_iterations"])))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -91,6 +105,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l3_demo()
     if args.command == "l4":
         return l4_demo()
+    if args.command == "l5":
+        return l5_demo()
     parser.print_help()
     return 1
 

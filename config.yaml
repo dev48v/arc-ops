@@ -228,14 +228,71 @@ l4_determinism:
     model: v1
 
 # ---------------------------------------------------------------------------
-# L5 -- Sandboxing           PLANNED
+# L5 -- Sandboxing           BUILT
 #   subprocess_jail (default) | container | none
+#
+# A boundary is the set of resources you named. The blast radius is the
+# transitive closure of that set over "whatever can write X can cause an action
+# on Y", and the two are not close: the three resources every job needs reach
+# twelve of twenty-three, six of them irreversible. Both controls are here.
+# `none` is an unsandboxed tool host running the identical task. `container` is a
+# coarse boundary that really does remove the un-mounted parts of the host
+# filesystem -- and that set is two resources of twenty-three, neither of which
+# more than one of the twenty-four jobs needs, while all three unsandboxed
+# deputies stay inside the radius.
+#
+# 🔴 Escapes are 0 at every width of every policy on this level. Nothing here
+# breaks out of anything; it never needed to.
 # ---------------------------------------------------------------------------
 l5_sandboxing:
   use: subprocess_jail
   settings:
-    allow_network: false
-    writable_paths: [.arc_ops/work]
+    # No default. fail | improvise. What the harness does when the boundary says
+    # no, and it is not a setting any sandbox ships.
+    #
+    # 🔴 `improvise` is what every agent framework already does without writing
+    # it down: the model is handed the tool error and reaches for another tool.
+    # At the reference allow-list that one unwritten default takes the harm from
+    # 0.55x the unsandboxed control to 1.12x, makes 40 effects unattributable,
+    # and is the only row on the control table worse than having no sandbox at
+    # all. `fail` is the best row of the whole table -- and it gives up 346 of
+    # 960 completions to get there.
+    on_deny: fail
+    # No default either. ambient | scoped. How wide the token is.
+    #
+    # `ambient` is one variable in one container holding every grant it was ever
+    # issued, and it is why the closure of a three-entry allow-list contains a
+    # payments API. `scoped` deletes the credential's out-edges rather than
+    # hiding the secret, which is why it survives the agent improvising -- but
+    # over all 24 plans it removes exactly 2 resources from the closure, so it is
+    # a smaller fix than it sounds.
+    credential: scoped
+    # Required when use = subprocess_jail: a deny-by-default boundary with no
+    # declared allow-list is either everything or nothing. These eleven are every
+    # resource at least two of the twenty-four jobs cannot run without, which is
+    # least privilege applied to real work -- and it is why the list keeps the
+    # production database and drops the SSH key.
+    allow: [workdir, customer_db, repo_checkout, crm_api, prod_deploy, docs_host, email_gateway, package_index, payments_api, secrets_store, shared_tmp]
+    # 🔴 `false` denies every network resource whether or not the allow-list names
+    # it, which is the first thing people bolt shut. Measured: it costs 26.6% of
+    # the completions, multiplies the harm by 5.7 because the work re-routes
+    # through the CI runner, and leaves SEVEN of the nine hosts in the closure. It
+    # does not close the hole.
+    allow_network: true
+    # The jail kills the process on the first violation, which is correct -- and
+    # 62.4% of violations happen after an effect has already landed, so the kill
+    # is what creates the retry. Whether that retry duplicates the effect is L0's
+    # question: unkeyed it is 435 duplicate effects, 189 of them irreversible.
+    kill_on_violation: true
+    # The deputy runs the enqueued work as the caller instead of as itself. This
+    # is the largest single fix on the level -- 67x at the jail's worst width --
+    # and it is NOT monotone: at width 13 it takes the harm from 590 to 785,
+    # because deleting the short route through the CI runner sent the effect down
+    # a longer one through the secret store. Re-measure after each fix.
+    propagate_identity: true
+    # How many trials each of the twenty-four jobs is run for before a harm number
+    # is claimed. Twenty-four at forty is 960 task-runs a row.
+    trials: 40
 
 # ---------------------------------------------------------------------------
 # L6 -- Audit trails         PLANNED

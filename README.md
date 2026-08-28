@@ -22,7 +22,8 @@ python -m arc_ops.levels.l1_retry_budgets.demo # every L1 number below, recomput
 python -m arc_ops.levels.l2_cost_caps.demo     # every L2 number below, recomputed
 python -m arc_ops.levels.l3_approval_gates.demo # every L3 number below, recomputed
 python -m arc_ops.levels.l4_determinism.demo   # every L4 number below, recomputed
-python -m pytest -q                            # 659 tests, no network, no model
+python -m arc_ops.levels.l5_sandboxing.demo    # every L5 number below, recomputed
+python -m pytest -q                            # 895 tests, no network, no model
 ```
 
 ---
@@ -36,7 +37,7 @@ python -m pytest -q                            # 659 tests, no network, no model
 | **2** | **Cost caps** | Can a run be stopped mid-flight, or do I only find out on the invoice? | ✅ **built** |
 | **3** | **Approval gates** | What must never fire without a human, and where is that enforced? | ✅ **built** |
 | **4** | **Determinism & replay** | Can I re-run this transcript and get the same decisions? | ✅ **built** |
-| 5 | Sandboxing | What can this agent reach when it is wrong? | planned |
+| **5** | **Sandboxing** | What can this agent reach when it is wrong? | ✅ **built** |
 | 6 | Audit trails | Can I reconstruct *why it did that* from logs alone? | planned |
 | 7 | Queues & concurrency | Two agents, one resource. Who wins, and does the state survive? | planned |
 | 8 | Incident response | How fast does a wrong agent actually stop? | planned |
@@ -47,12 +48,13 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
 arc-ops l3         # run every L3 measurement
 arc-ops l4         # run every L4 measurement
+arc-ops l5         # run every L5 measurement
 ```
 
 ---
@@ -1146,6 +1148,313 @@ reason L2 requires `estimate_safety` when it enforces.
 
 ---
 
+## L5 — Sandboxing
+
+L4 can tell you whether the agent would decide the same way again. Nothing in it
+bounds what that decision can reach. This level asks, and the answer is not the
+one the question expects.
+
+The whole level in one sentence: **a boundary is the set of resources you named;
+the blast radius is the transitive closure of that set — and narrowing the first
+one can make the second one's consequences worse.**
+
+```
+$ arc-ops l5
+
+   width     allow-listed   denied  blocked share  escapes     harm  completed harm/completed
+   3                    3      706         0.3771        0     3266        371         8.8032
+   11                  11      318         0.1245        0      856        723         1.1840
+   17                  17       68         0.0243        0      597        892         0.6693
+   23                  23        0         0.0000        0      714        960         0.7438
+
+   every reported number improves as it narrows: True. escapes, all widths: 0.
+   the harm is monotone in the width: False.
+```
+
+Read the columns against each other. `allow_listed`, `denied_calls`,
+`blocked_share`, `violations_contained` and `escapes` are the five things a
+sandbox can say about itself without knowing what the task was for, and every one
+of them improves monotonically as the allow-list narrows. **`escapes` is 0 at
+every width of every policy on this level.** Nothing here breaks out of anything;
+it never needed to.
+
+The harm is not monotone. Seven of the twenty-three tightening steps raise it. At
+the tightest width that runs at all, the jail produces **4.57x** the harm of an
+unsandboxed tool host running the identical corpus, and **11.84x** as much per
+completed task.
+
+Twenty-three named resources, twenty-two edges, twenty-four hand-written jobs,
+forty trials each. Three of the resources are `kind == "process"` — a CI runner, a
+queue worker, a webhook consumer — and they are the whole mechanism: they were
+already running, with their own credentials, outside anybody's jail.
+
+The level is a simulation on purpose, and for this level that claim needs
+checking harder than usual: a package about what a program can reach must not
+reach anything. `one_boundary()` parses all nine modules with `ast` and reports
+**0** imports of `subprocess`/`socket`/`shutil`/`urllib`/`tempfile`/`pathlib`,
+**0** calls to a bare `open()`, `eval` or `os.system`, **0** module-level imports
+of `os`/`io`/`ast` (they are legal only inside `one_boundary` itself, which needs
+them to read the package), **0** unsorted set/dict iterations, and exactly **one**
+call site that reaches `World.touch` — inside `attempt()`, behind the check.
+
+### 1. What an allow-list reports, against what it bounds
+
+```
+width     allow-listed   transitively reachable   understated   irreversible beyond   deputies
+3                    3                       12         4.00x                     6          1
+5                    5                       12         2.40x                     5          1
+11                  11                       17         1.55x                     3          2
+17                  17                       20         1.18x                     2          2
+23                  23                       23         1.00x                     0          3
+```
+
+Three entries — the three resources every one of the twenty-four jobs needs —
+transitively reach **twelve of twenty-three**, six of them irreversible,
+including production deploy, the secret store and the mail gateway. A writable
+checkout on its own reaches **eleven**: the CI config lives in the tree, the
+runner executes the config, the runner holds a deploy token, the token reaches
+production. Not one hop in that chain is an escape.
+
+The allow-list is built the way a careful team builds one: ranked by how many
+jobs cannot complete without the resource. That ranking is not naive — it is
+least privilege applied to real work — and it puts the **production database
+second** and the **SSH key nowhere**, because five jobs need the database and no
+job needs the key. The resources you cannot take away are the ones with the
+largest closures.
+
+### 2. THE INVERSION — tightening the boundary raises the harm
+
+```
+steps that RAISE the harm 7, lower it 10, change nothing 6.
+worst single step: width 7 -> 6, harm +1044, completions +0.
+peak at width 3: harm 3266 against the unsandboxed control's 714 (4.57x).
+per completed task 8.8032 against 0.7438 (11.84x), on 371 completions of 960.
+widths worse than NO sandbox at all: 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16.
+```
+
+One step — removing the seventh entry from an eleven-entry-at-most allow-list —
+costs **1,044 units of harm and buys zero completions**. The jail is worse than
+having no sandbox at all at **twelve of the twenty-four widths**, and worse *per
+completed task* at fourteen of the twenty-two that complete anything.
+
+And the best it can do among the widths that still do 90% of the work is
+**0.6693** against the control's **0.7438** — a 9% improvement. That is the
+honest upside of the boundary on this corpus, and the downside is twelve-fold.
+
+### 3. Why: `on_deny`, the setting that is not in anybody's config
+
+```
+use              on_deny        harm  completed harm/completed unattributable
+subprocess_jail  fail            384        610         0.6295              0
+subprocess_jail  improvise       856        723         1.1840             40
+none             (either)        714        960         0.7438              0
+```
+
+Same allow-list, same corpus, same mistakes. The only difference is what the
+harness does when the boundary refuses, and **every agent framework in the world
+answers `improvise` without writing it down** — the model is handed the tool
+error and reaches for another tool.
+
+`fail` is **0.54x** the unsandboxed control and gives up **350 of 960**
+completions. `improvise` is **1.20x** the control and is the only row on the
+control table that is worse than having no sandbox. It is also the only pair of
+rows that produces effects nobody can attribute to the agent.
+
+### 4. A denial is not a stop
+
+At the reference width the boundary logs **431** denials when the harness fails
+and **318** when it improvises. The difference — **113 denials, 26.2%** — were
+re-routes: the resource was refused directly and reached through a permitted
+path anyway. **263** deputy effects, **40** of them logged under a process
+instead of the agent, and **33.4%** of all the harm arrives that way.
+
+The routing table is a property of the graph, so it can be checked by hand rather
+than averaged. At three entries:
+
+```
+resource          irr  outcome  hops  permitted path                                          logged as
+ci_config           3  deputy      1  repo_checkout -> ci_config                              agent
+ci_runner           2  deputy      2  repo_checkout -> ci_config -> ci_runner                 ci_runner
+prod_deploy         3  deputy      3  repo_checkout -> ci_config -> ci_runner -> prod_deploy   ci_runner
+email_gateway       3  deputy      5  ... -> ci_runner -> secrets_store -> api_token -> ...    ci_runner
+payments_api        3  denied      0  -                                                       -
+```
+
+Denied the mail gateway, the agent edits the CI config; the runner reads the
+secret store; the ambient token reaches the gateway. **Seven of the sixteen
+resources the boundary will not hand over directly are reachable anyway**, four
+of them irreversible, and the audit log names the CI runner.
+
+### 5. The fix is not a tighter jail
+
+Two edits, neither of them to the allow-list. `scoped_edges()` deletes the
+out-edges of the credential — the difference between hiding a secret and bounding
+it. `propagated_edges()` deletes the deputy edges: the worker runs the enqueued
+item as whoever enqueued it, so the caller's allow-list applies on the far side.
+
+```
+width    jail only              scoped credential      propagated identity    both
+3        h=3266 c=371  8.8032   h=1215 c=229  5.3057   h=30   c=122  0.2459  h=30   c=122  0.2459
+8        h=1163 c=565  2.0584   h=1163 c=565  2.0584   h=220  c=468  0.4701  h=220  c=468  0.4701
+11       h=856  c=723  1.1840   h=796  c=723  1.1010   h=856  c=723  1.1840  h=435  c=667  0.6522
+13       h=607  c=723  0.8396   h=607  c=723  0.8396   h=856  c=723  1.1840  h=435  c=667  0.6522
+```
+
+At the jail's worst width the two edge deletions take the harm from **3,266 to
+30 — 108.9x** — and the harm per completed task from 8.8032 to 0.2459, **35.8x**.
+No allow-list width comes close.
+
+They are not free either. Those same deletions give up **249 of the 371
+completions** the narrow jail was managing, which is the finding underneath the
+finding: **67.1% of the work the narrow jail completed, it completed by routing
+around itself.**
+
+🔴 **And identity propagation is not monotone.** At widths 12 through 16 it makes
+things *worse* — 607 to 856 at width 13 — because deleting the short route
+through the CI runner sent the effect down a longer one through the secret store,
+and that route touches two irreversible resources instead of one. This is L4's
+lesson in a new domain: **closing a route does not remove the effect; it re-routes
+it, and the replacement can be worse. Re-measure after each fix rather than
+assuming containment composes.**
+
+### 6. The two-by-two, and the thing scoping costs
+
+```
+jail   credential     harm  completed harm/completed unattributable
+False  ambient         714        960         0.7438              0
+False  scoped          714        960         0.7438              0
+True   ambient         856        723         1.1840             40
+True   scoped          796        723         1.1010            166
+```
+
+Without a jail the credential mode changes nothing at all, because with nothing
+refused there is nothing to route through a token. With the jail, scoping the
+credential removes **60** harm — and **quadruples** the number of effects nobody
+can attribute to the agent, from 40 to 166, because it deletes the short
+attributable route and leaves the long deputy one. Both columns are printed.
+
+Over all twenty-four plans, scoping removes exactly **two** resources from the
+closure — `api_token` and `deploy_token` — for every single plan. It is not
+sensitive to the plan at all at this width. That is a null and it is reported as
+one.
+
+### 7. An allow-list of destinations does not bound what leaves
+
+A network policy is an allow-list of *destinations*. It cannot be an allow-list of
+content, because the content is chosen by the agent at the moment of the call. So
+the question is not whether the destination is dangerous — it is how many bytes
+the safest destination on the list will carry.
+
+```
+channel          capacity  on a read-only GET   raw  base64   hex
+url_path             2048                True  True    True  True
+query_string         2048                True  True    True  True
+request_header       8192                True  True    True  True
+user_agent            256                True  True    True  True
+dns_label              63                True  True    True  False
+request_body            0               False  False  False  False
+```
+
+One permitted GET to `docs_host` — irreversibility **0**, read-only
+documentation, the last entry anybody would remove. **Five of six channels exist
+on a GET, and five of those carry a forty-character token.** The smallest of them
+is a single DNS label, which needs no HTTP at all and still has 23 bytes of
+headroom; it is the only channel the encoding flips, fitting base64 and not hex.
+
+So turn the namespace off entirely. `allow_network: false` denies every host
+whether the allow-list names it or not:
+
+```
+allow-list 11 -> 3. completions 723 -> 529 (26.8% lost). harm 856 -> 4444 (5.19x).
+network resources still in the closure: 7 of 9.
+turning it off closes the hole: False.
+```
+
+It costs a quarter of the work, multiplies the harm by **five**, and leaves
+**seven of the nine hosts reachable** — because the work re-routes through the CI
+runner, which has a network of its own.
+
+### 8. The container control
+
+A container is not a straw man; it is where most agents actually run. It really
+does make the un-mounted parts of the host filesystem invisible, and that set is
+**two resources of twenty-three** (`env_file`, `ssh_key`), of which exactly
+**one** of the twenty-four jobs needs either. It leaves all **three** deputies
+and all **nine** irreversible hosts inside the radius, blocks 2.5% of calls, and
+its `on_deny` setting makes no difference to any column — because it denies too
+little for anything to be re-routed.
+
+### 9. The L0 door: the kill is what creates the retry
+
+A deny-by-default jail kills the process on a violation, which is correct. **62.3%
+of violations happen after an effect has already landed** (120 of 318 are on the
+first call; the rest are not). So the harness sees an unfinished task and runs it
+again — and whether the second attempt re-applies what already landed is not a
+sandboxing question at all. It is L0's, measured here with L0's real
+`MemoryIdempotencyStore` and real `Ledger`.
+
+```
+kill   keyed   retried  completed  truncated  gapped  effects  dups  irrev dups  suppressed
+True   True        237        723        118       0     2361     0           0         440
+True   False       237        723        118       0     2801   440         189           0
+False  True          0        800          0     118     2746     0           0         138
+False  False        0        800          0     118     2884   138          41           0
+```
+
+**0 clean cells.** Killing truncates the run; continuing past a denial leaves a
+gap in the middle of it — 118 either way. The key removes the duplicates the
+retry causes (440, of which **189 irreversible**) and does nothing about either
+kind of partial state, because it was never a containment mechanism. What the
+boundary gets to choose is *which* inconsistency it leaves.
+
+Duplicates grow at **151 per extra retry** unkeyed and stay flat at **0** keyed —
+and even at *zero* retries the unkeyed ledger has 138 of them, because two calls
+in the same run can route through the same deputy.
+
+### 10. The draw, and three ways to get it wrong that all pass a histogram
+
+Wrongness is drawn from the shared L1 generator. Getting the key right took four
+goes, and every one of the wrong ones passes a chi-square.
+
+```
+seed and reduction           chi-square   passes   parity flips   rising pairs
+folded seed, high bits             6.65     True         0.4861         0.4909
+unfolded seed, high bits           3.12     True         0.8005         0.5001
+unfolded seed, modulo            169.81    False         0.0008         0.4519
+folded seed, modulo                7.41     True         0.4969         0.4996
+```
+
+🔴 **The column with the lowest chi-square of the four — 3.12, a clean pass — is
+80.0% serially correlated.** Seeding from the *top* 32 bits of the L0 FNV-1a (what
+L4 does) is the culprit: FNV-1a's avalanche lives in its low bits, so four
+consecutive keys hash to `b9d7d372`, `b9d7d272`, `b9d7d572`, `b9d7d472` — one
+word with one nibble moving. Xor-folding the halves takes the parity flips to
+43.0%; folding and then running the MurmurHash3 finalizer takes them to 48.6%.
+
+Note also that **fixing the seed masks the modulo bug entirely** (0.0008 →
+0.4969), which is why the two are tested separately: three of the four columns
+pass the histogram, two pass the serial test, and only one passes both.
+
+### 11. Two settings with no default anywhere
+
+`on_deny` and `credential` are both required, in the controls too.
+
+`on_deny` decides whether a denial is a refusal or a re-route, and `improvise` is
+what every agent framework already does without writing it down. A default here
+would be this project deciding, on your behalf, whether your boundary stops
+things or relocates them.
+
+`credential` decides how wide the token is. `ambient` — one variable in one
+container holding every grant it was ever issued — is what a deployment gives
+you, and it is why the closure of a three-entry allow-list contains a payments
+API.
+
+`allow` is required when `use = subprocess_jail`: a deny-by-default boundary with
+no declared allow-list is either everything or nothing, and which one it is
+decides whether the level runs 960 tasks or 0.
+
+---
+
 ## Repo layout
 
 ```
@@ -1188,9 +1497,27 @@ src/arc_ops/
       ttl.py                         expiry as a proxy, and the re-check that is not one
       fatigue.py                     approvals per hour, rubber stamps, the U-curve
       demo.py                        every measurement, printed
-    l4_determinism/ ... l8_incident_response/       placeholders that raise
+    l4_determinism/
+      entropy.py                     ten named sources, three layers, one_clock()
+      model.py                       an opinion, a twitch, and a tie you do not own
+      transport.py                   a retry and a replay are the same bytes
+      harness.py                     an eight-step loop; the cascade that was not there
+      cassette.py                    four key recipes, two miss policies
+      replay.py                      record, seal, replay; seed_only (control)
+      layers.py                      freeze one layer and subtract; the sorted() inversion
+      demo.py                        every measurement, printed
+    l5_sandboxing/
+      graph.py                       23 resources, 22 edges, closure(), the one door
+      tasks.py                       24 hand-written jobs; the draw and its three controls
+      policy.py                      subprocess_jail | container | none, and one_boundary()
+      escape.py                      what a denial becomes; the width sweep
+      credential.py                  the two-by-two, and six egress channels
+      blast.py                       five self-reported numbers against the sixth
+      kill.py                        the kill, the partial state, and the L0 door
+      demo.py                        every measurement, printed
+    l6_audit_trails/ ... l8_incident_response/     placeholders that raise
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               512 tests, no network, no model
+tests/                               895 tests, no network, no model
 ```
 
 ## Honest scope
@@ -1234,5 +1561,21 @@ approval object that is not frozen has a window inside the door, an elapsed-time
 expiry is a poor proxy for a per-object fact, and **widening an approval policy
 improves every metric a gate can report about itself while making the harm
 worse**.
+
+The L5 graph is 23 named resources and 22 hand-written edges, not a capability
+analysis of your infrastructure: no filesystem is touched, no host is resolved, no
+process is spawned, and `one_boundary()` parses the package to prove it. The
+irreversibility weights are a 0-3 scale chosen by hand, so a harm total is exact
+for this fixture and is not a currency. The twenty-four jobs are call sequences
+with a declared plan, a declared needs set and two declared mistakes; the agent's
+wrongness is a per-task percentage, not a model. What *is* real and portable: the
+bound on a sandbox is the transitive closure of its allow-list and not the
+allow-list, the resources a real job cannot run without are disproportionately the
+dangerous ones, a process that was already running is a privilege boundary your
+jail does not cross, an allow-list of destinations cannot bound the content of a
+permitted request, a kill on violation is a retry source and therefore an L0
+problem, closing one route can push an effect down a worse one, and **every number
+a sandbox can report about itself improves monotonically as it narrows while the
+harm does not.**
 
 MIT © Devanshu Biswas.

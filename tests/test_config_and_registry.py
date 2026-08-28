@@ -21,6 +21,7 @@ from arc_ops.levels.l1_retry_budgets.budget import NoBudget, TokenBucketBudget
 from arc_ops.levels.l2_cost_caps import CostPolicy
 from arc_ops.levels.l3_approval_gates import ApprovalPolicy
 from arc_ops.levels.l4_determinism import ReplayPolicy
+from arc_ops.levels.l5_sandboxing import SandboxPolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
@@ -28,6 +29,7 @@ from arc_ops.registry import (
     build_l0_store,
     build_l1_policy,
     build_l2_policy,
+    build_l5_policy,
     built_levels,
     spec_for,
 )
@@ -39,14 +41,16 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_five_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4]
+def test_exactly_six_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5]
     assert ApprovalPolicy is not None and ReplayPolicy is not None
+    assert SandboxPolicy is not None
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
     assert spec_for(2).title == "Cost caps"
     assert spec_for(3).title == "Approval gates"
     assert spec_for(4).title == "Determinism & replay"
+    assert spec_for(5).title == "Sandboxing"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -139,7 +143,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [5, 6, 7, 8])
+@pytest.mark.parametrize("index", [6, 7, 8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -157,7 +161,7 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 4 and out.count("[built]") == 5
+    assert out.count("[planned]") == 3 and out.count("[built]") == 6
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
@@ -165,6 +169,7 @@ def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert "110.0" in out and "400.0" in out
     assert "hard_abort" in out and "check_at" in out
     assert "intent_occurrence" in out and "unsorted iterations" in out
+    assert "World.touch" in out and "unsandboxed deputies" in out
 
 
 def test_the_package_declares_a_version():
@@ -349,4 +354,146 @@ def test_the_l2_policy_serialises_for_the_cli():
     d = _l2().as_dict()
     for key in ("use", "max_cost_cents", "check_at", "estimate_safety", "recovery",
                 "checkpoint_overhead_cents", "concurrency", "enforcing"):
+        assert key in d
+
+
+# --------------------------------------------------------------------- L5 wiring
+def _l5(use="subprocess_jail", **settings):
+    base = {
+        "on_deny": "fail",
+        "credential": "scoped",
+        "allow": ["workdir", "customer_db", "repo_checkout"],
+    }
+    base.update(settings)
+    return build_l5_policy({"l5_sandboxing": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l5_policy():
+    policy = build(5, load(DEFAULT_PATH))
+    assert isinstance(policy, SandboxPolicy)
+    assert policy.use == "subprocess_jail"
+    assert policy.on_deny == "fail"
+    assert policy.credential == "scoped"
+    assert len(policy.allow) == 11
+    assert policy.allow_network is True
+    assert policy.propagate_identity is True
+    assert policy.enforcing is True
+    assert policy.improvises is False
+
+
+def test_the_deny_action_has_no_default_anywhere_in_the_stack():
+    """'improvise' is what every framework already does without writing it down."""
+    with pytest.raises(KeyError):
+        build_l5_policy({"l5_sandboxing": {"use": "subprocess_jail",
+                                           "settings": {"credential": "scoped",
+                                                        "allow": ["workdir"]}}})
+
+
+def test_the_credential_width_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l5_policy({"l5_sandboxing": {"use": "subprocess_jail",
+                                           "settings": {"on_deny": "fail",
+                                                        "allow": ["workdir"]}}})
+
+
+def test_improvising_is_a_legal_answer_but_has_to_be_chosen_out_loud():
+    assert _l5(on_deny="improvise").improvises is True
+    with pytest.raises(KeyError):
+        _l5(on_deny="retry")
+
+
+def test_an_ambient_credential_is_selectable_because_it_is_what_people_ship():
+    assert _l5(credential="ambient").credential == "ambient"
+    with pytest.raises(KeyError):
+        _l5(credential="vault")
+
+
+def test_the_jail_option_requires_a_declared_allow_list():
+    with pytest.raises(KeyError):
+        build_l5_policy({"l5_sandboxing": {"use": "subprocess_jail",
+                                           "settings": {"on_deny": "fail",
+                                                        "credential": "scoped"}}})
+    # the controls do not need one, because they do not deny by default
+    control = build_l5_policy({"l5_sandboxing": {"use": "container",
+                                                 "settings": {"on_deny": "fail",
+                                                              "credential": "scoped"}}})
+    assert control.allow == ()
+
+
+def test_both_l5_controls_still_have_to_state_the_settings_they_ignore():
+    """Otherwise a control row and an enforcing row are two different experiments."""
+    for use in ("container", "none"):
+        with pytest.raises(KeyError):
+            build_l5_policy({"l5_sandboxing": {"use": use,
+                                               "settings": {"credential": "scoped"}}})
+        with pytest.raises(KeyError):
+            build_l5_policy({"l5_sandboxing": {"use": use,
+                                               "settings": {"on_deny": "fail"}}})
+
+
+def test_an_unknown_l5_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l5(use="gvisor")
+
+
+def test_an_allow_list_naming_an_unknown_resource_is_refused():
+    with pytest.raises(KeyError):
+        _l5(allow=["workdir", "s3"])
+
+
+def test_a_sweep_of_nothing_is_refused():
+    with pytest.raises(ValueError):
+        _l5(trials=0)
+
+
+def test_the_config_can_select_the_unsandboxed_control():
+    control = build_l5_policy({"l5_sandboxing": {"use": "none",
+                                                 "settings": {"on_deny": "fail",
+                                                              "credential": "ambient"}}})
+    assert control.enforcing is False
+    assert len(control.allowed()) == 23
+    assert control.understated_by() == 0
+
+
+def test_the_container_control_leaves_all_three_deputies_inside():
+    container = build_l5_policy(
+        {"l5_sandboxing": {"use": "container",
+                           "settings": {"on_deny": "fail", "credential": "ambient"}}})
+    assert len(container.allowed()) == 21
+    assert len(container.uncovered_deputies()) == 3
+
+
+def test_the_jail_reports_the_two_numbers_the_level_is_about():
+    policy = _l5(credential="ambient")
+    assert len(policy.allowed()) == 3
+    assert len(policy.reachable()) == 12
+    assert policy.understated_by() == 9
+
+
+def test_only_the_enforcing_l5_policies_deny_anything():
+    assert _l5().execute()["denied"] > 0
+    control = build_l5_policy({"l5_sandboxing": {"use": "none",
+                                                 "settings": {"on_deny": "fail",
+                                                              "credential": "ambient"}}})
+    assert control.execute()["denied"] == 0
+
+
+def test_nothing_a_configured_policy_does_ever_escapes_its_closure():
+    for use in ("subprocess_jail", "container", "none"):
+        if use == "subprocess_jail":
+            policy = _l5(on_deny="improvise", credential="ambient")
+        else:
+            policy = build_l5_policy(
+                {"l5_sandboxing": {"use": use,
+                                   "settings": {"on_deny": "improvise",
+                                                "credential": "ambient"}}})
+        assert policy.execute()["escapes"] == []
+
+
+def test_the_l5_policy_serialises_for_the_cli():
+    d = _l5().as_dict()
+    for key in ("use", "on_deny", "credential", "allow", "allow_listed",
+                "allow_network", "propagate_identity", "kill_on_violation",
+                "trials", "enforcing", "improvises", "transitive_reachable",
+                "understated_by", "uncovered_deputies"):
         assert key in d
