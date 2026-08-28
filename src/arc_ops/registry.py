@@ -23,6 +23,7 @@ from .levels.l4_determinism import build as _build_l4
 from .levels.l5_sandboxing import SPEC as L5
 from .levels.l5_sandboxing import build as _build_l5
 from .levels.l6_audit_trails import SPEC as L6
+from .levels.l6_audit_trails import build as _build_l6
 from .levels.l7_queues import SPEC as L7
 from .levels.l8_incident_response import SPEC as L8
 
@@ -119,6 +120,16 @@ def build_l5_policy(config: Mapping[str, Any]) -> Any:
     return _build_l5(config)
 
 
+def build_l6_policy(config: Mapping[str, Any]) -> Any:
+    """Turn the ``l6_audit_trails`` block of the config into a live audit policy.
+
+    Thin for the same reason :func:`build_l1_policy` is: the required-setting
+    checks live next to the code that reads them, so a level cannot be wired up
+    here and validated nowhere.
+    """
+    return _build_l6(config)
+
+
 def build_l4_policy(config: Mapping[str, Any]) -> Any:
     """Turn the ``l4_determinism`` block of the config into a live replay policy.
 
@@ -138,6 +149,7 @@ BUILDERS: dict[int, Any] = {
     3: build_l3_policy,
     4: build_l4_policy,
     5: build_l5_policy,
+    6: build_l6_policy,
 }
 
 

@@ -18,6 +18,8 @@ from .levels.l4_determinism.demo import main as l4_demo
 from .levels.l4_determinism.entropy import one_clock
 from .levels.l5_sandboxing.demo import main as l5_demo
 from .levels.l5_sandboxing.policy import one_boundary
+from .levels.l6_audit_trails.demo import main as l6_demo
+from .levels.l6_audit_trails.recorder import one_record
 from .registry import LEVELS, build
 
 
@@ -44,6 +46,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l3", help="run every L3 measurement")
     sub.add_parser("l4", help="run every L4 measurement")
     sub.add_parser("l5", help="run every L5 measurement")
+    sub.add_parser("l6", help="run every L6 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -94,6 +97,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                  len(boundary["door_call_sites"]), ", ".join(boundary["door_functions"]),
                  len(boundary["forbidden_imports"]),
                  len(boundary["unsorted_iterations"])))
+        book = build(6, cfg)
+        print("l6 policy -> %s" % book.as_dict())
+        pen = one_record()
+        print("l6 schema of %d fields declares %d term(s) and can read %d; %d "
+              "modules parsed, %d call site(s) on Journal.write in %s, %d "
+              "forbidden imports, %d unsorted iterations, reconstructor blind: %s"
+              % (len(book.declared()), len(book.usable_terms()) + len(book.blind_terms()),
+                 len(book.usable_terms()), pen["modules"], len(pen["pen_call_sites"]),
+                 ", ".join(pen["pen_functions"]), len(pen["forbidden_imports"]),
+                 len(pen["unsorted_iterations"]), pen["the_reconstructor_is_blind"]))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -107,6 +120,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l4_demo()
     if args.command == "l5":
         return l5_demo()
+    if args.command == "l6":
+        return l6_demo()
     parser.print_help()
     return 1
 

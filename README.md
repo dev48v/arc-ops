@@ -38,7 +38,7 @@ python -m pytest -q                            # 895 tests, no network, no model
 | **3** | **Approval gates** | What must never fire without a human, and where is that enforced? | ✅ **built** |
 | **4** | **Determinism & replay** | Can I re-run this transcript and get the same decisions? | ✅ **built** |
 | **5** | **Sandboxing** | What can this agent reach when it is wrong? | ✅ **built** |
-| 6 | Audit trails | Can I reconstruct *why it did that* from logs alone? | planned |
+| **6** | **Audit trails** | Can I reconstruct *why it did that* from logs alone? | ✅ **built** |
 | 7 | Queues & concurrency | Two agents, one resource. Who wins, and does the state survive? | planned |
 | 8 | Incident response | How fast does a wrong agent actually stop? | planned |
 
@@ -48,13 +48,14 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail, L6 log
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
 arc-ops l3         # run every L3 measurement
 arc-ops l4         # run every L4 measurement
 arc-ops l5         # run every L5 measurement
+arc-ops l6         # run every L6 measurement
 ```
 
 ---
@@ -1455,6 +1456,231 @@ decides whether the level runs 960 tasks or 0.
 
 ---
 
+## L6 — Audit trails
+
+L5 bounds what a wrong agent can reach. Nothing in it reconstructs *why* it
+reached. This level asks, and the answer is not the one the question expects.
+
+The whole level in one sentence: **completeness and reconstructability are
+different quantities, they are optimised by opposite decisions, and every metric
+a log reports about itself measures the first one.**
+
+```
+$ arc-ops l6
+
+   width   records  coverage  fill rate     bytes     recon      rate  incidents    robust
+   11          156    1.0000     0.9213     25644         0    0.0000     0.0000    0.0000
+   12          156    1.0000     0.9279     40620        84    0.5385     0.3684    0.8140
+   13          156    1.0000     0.9334     43116        84    0.5385     0.3684    0.8140
+   14          156    1.0000     0.8874     43836        84    0.5385     0.3684    0.8140
+   15          156    1.0000     0.8829     45884        84    0.5385     0.3684    0.8140
+
+   the last three fields cost 5264 bytes a run and buy 0 reconstructions.
+   first width that can answer 'would it decide the same again': None.
+```
+
+Twenty-four hand-written runs, **156 decisions**, six scoring terms, fifteen
+fields. Every rate is denominated in **steps**, not in records, because a step
+with no line is a step nobody can reconstruct — denominating it in records is how
+a log that drops most of its lines reports a perfect rate.
+
+The level is a simulation, and for this one that claim needs checking harder than
+usual: a package about what a log can prove must not read a clock or a file.
+`one_record()` parses all ten modules with `ast` and reports **0** imports of
+`time`/`datetime`/`logging`/`json`/`socket`, **0** calls to a bare `open()` or
+`time.time()`, **0** module-level imports of `os`/`io`/`ast`, **0** unsorted
+set/dict iterations, exactly **one** call site that appends to a `Journal` — inside
+`emit()` — and the load-bearing one: **`replay.py`'s entire import list is the
+field table and the scoring function.** The reconstructor cannot see the corpus it
+is scored against. A reconstruction rate computed by code holding the answer is
+not a measurement, and every published one is.
+
+### 1. What a log reports, against what anybody can re-derive
+
+Five numbers an audit trail can report about itself without knowing what the run
+was for: `fields_declared`, `records_written`, `record_coverage`,
+`field_fill_rate`, `bytes_written`. Four of the five improve monotonically as the
+schema widens. The fifth, the fill rate, does not — and it falls for a reason that
+has nothing to do with the log: at width 7 `tool_name` arrives, and 111 of the 156
+steps did not call a tool. **The metric marks a record down for being honest about
+a blank.**
+
+Reconstruction needs two things before it needs any reason at all: the
+**candidate set** the argmax was taken over (96 bytes, twelfth on the ladder,
+and nothing in the wild logs it) and the **action** to check the answer against.
+Nothing reconstructs below width 12. Above it, nothing improves.
+
+### 2. THE INVERSION — hashing buys 0.1406 of fill rate and zero reconstructions
+
+```
+redact    fill rate      bytes    records      recon    incidents    questions
+none         0.8829      72852        156        101       0.6053         1095
+hash         0.8829      45884        156         84       0.3684          919
+drop         0.7423      40620        156         84       0.3684          919
+```
+
+`hash` and `drop` destroy **identical** information: the field is unusable to a
+reconstruction either way. They reconstruct the same 84 decisions, answer the same
+919 questions, and report a field-fill rate **0.1406 apart**, because a hashed
+field is still a populated field. Hashing is the setting a compliance review asks
+for and it is, measured, a change to the dashboard.
+
+Three of the fifteen fields are sensitive — `goal` (a person's prompt),
+`tool_result` (a payload), `retrieved_docs` (the retrieved context) — and they
+carry **three of the six terms**. That collision is the level: *the fields you have
+to redact are the fields that explain the decision.* Under `redact: hash` the
+question "would it decide the same way again" is unanswerable at **every one of
+the sixteen widths**, and the schema's last three fields cost **5,264 bytes a run
+for zero reconstructions**.
+
+### 3. The log is worst exactly where it is read
+
+```
+reconstructed overall            84 of 156 = 0.5385
+on the 38 irreversible steps     14        = 0.3684   (1.46x worse)
+on the 113 fragile steps                     0.4336
+on the 43 robust ones                        0.8140   (1.88x)
+```
+
+A person opens an audit trail because something irreversible happened. Thirty-eight
+of the 156 decisions land on an action you cannot take back, and the log
+reconstructs **36.84%** of them against **81.40%** of the decisions nobody will ever
+ask about. `is_fragile()` says *would dropping any single one of the six terms
+change this decision* — **113 of 156** say yes, and **78.95%** of the irreversible
+steps do, against 72.44% overall.
+
+### 4. Ten questions, and the one nothing can answer
+
+```
+q1   What did it do?                            156  |  156 raw
+q5   What was it asked to do?                     0  |  156
+q6   What did it choose between?                156  |  156
+q7   Which document tipped it?                   28  |  156
+q8   Did the tool answer change the choice?     111  |  156
+q9   Would it decide the same way again?          0  |  156
+q10  What did it NOT see?                         0  |    0
+```
+
+Five of the ten are answered on every record at the reference settings. Two more
+are answered only on the steps where nothing happened — q7 on the 28 steps that
+retrieved nothing, q8 on the 111 that called no tool — which is the same shape as
+everything else here. **q10 cannot be answered by any schema at any width under any
+setting**, because a log records what was there and never what was absent, and the
+test suite asserts that rather than mentioning it.
+
+### 5. What one field is worth
+
+Removed one at a time from the raw log, 156 records:
+
+```
+action           156        candidates       156        policy_version    52
+retrieved_docs    42        goal              31        tool_name         17
+tool_result       17        prev_choice       12        model_version      7
+actor              0        outcome            0        run_id             0
+step               0        target             0        ts                 0
+```
+
+**The six fields every audit log already has are worth exactly zero
+reconstructions between them.** Removing all three sensitive fields costs 72 of
+156. The two that are worth everything are the action and the candidate set, and
+only one of those is ever written down.
+
+### 6. A record cap is not a size limit, it is a filter
+
+At 512 bytes with `on_overflow: drop_record` and nothing redacted, the log keeps
+**20 of 156** records. Those twenty retrieved **0.00** documents and made **0**
+tool calls between them; the 136 it dropped average 2.46 documents and account for
+all 45 tool calls. It keeps **4 of the 38 irreversible steps** and 15 of the 113
+fragile ones. Mean margin kept 9.45, dropped 16.27.
+
+A record is big because something happened at that step. **The cap therefore keeps
+the quiet steps and throws away the busy ones**, reports a coverage of 0.1282 and a
+fill rate of 0.7800 — numbers that read as *a bit low* — and its hash chain verifies
+perfectly.
+
+`drop_record` is also the only overflow rule on this level under which the
+reconstruction can fall at all, and the reason is structural rather than lucky: the
+ladder is bytes-ascending, so the field a cap reaches for is always the newest one,
+and removing the newest field can never undo an older one. `truncate_largest` and
+`drop_last` are monotone at every width by construction. **The overflow rule decides
+which direction the metric is allowed to lie in.**
+
+### 7. The chain proves the wrong thing
+
+Every entry carries the hash of the one before it, and it works:
+
+| failure mode | caught by the chain | caught by a 4-byte sequence stamp |
+|---|---|---|
+| an edited entry | **20 of 20** | 20 of 20 |
+| an entry deleted from the middle | 19 of 20 | 20 of 20 |
+| the **last** entry deleted | **0 of 1** | 1 of 1 |
+| a record that was **never written** | **0 of 136** | **136 of 136** |
+
+A hash chain proves nobody edited the log. It proves nothing about whether the log
+is complete, because there is no gap in a chain of the things that exist — and it
+cannot detect truncation of its own tail, because nothing follows the last entry to
+disagree. It verifies over an **empty schema** too. The fix is one integer,
+incremented by the emitter for every step it *considered*.
+
+### 8. The L0 door: a retry writes a second record
+
+L0's key stops a retried tool call from charging twice. Nobody puts the same key on
+the log. Eighty-eight effectful steps, thirteen of them retried:
+
+| log keyed | effect keyed | effects | records | what an auditor reads |
+|---|---|---|---|---|
+| no | no | 101 | 101 | the truth: it really did happen twice |
+| no | **yes** | 88 | 101 | the log says twice. It happened once. |
+| **yes** | no | 101 | 88 | the log says once. It happened twice. |
+| **yes** | **yes** | 88 | 88 | clean |
+
+Exactly **one clean cell of four**, and the log is wrong in **both** directions —
+inventing 13 effects in one cell and concealing 13 in another. Row three is the one
+a careful team produces: they read L0, they key the effect *and* they key the log,
+and if those are not the same key the audit trail actively conceals the duplicate.
+Concealment grows 13 per extra retry, to 52 at four. And `record_coverage`, the
+completeness number, reads **1.0000** in the two cells that write the same decision
+down twice and 0.8713 in the two that do not: **the metric rewards duplication.**
+
+Measured with L0's real `MemoryIdempotencyStore`, real `intent_key` and real
+`Ledger`, not a re-implementation of them.
+
+### 9. THE CONTROLS
+
+```
+use           redact        cap   records  coverage      fill     bytes     recon      rate  questions
+event_log     hash          512       156    1.0000    0.8829     45884        84    0.5385        919
+event_log     none          512       156    1.0000    0.8829     72852       101    0.6474       1095
+event_log     none         4096       156    1.0000    0.8829    133260       156    1.0000       1404
+summary_log   hash          512        24    0.1538    1.0000      1632         0    0.0000         24
+none          hash          512         0    0.0000    0.0000         0         0    0.0000          0
+```
+
+`summary_log` is the control the spec names: a log that records outcomes but not
+inputs, so the reconstruction visibly fails at **0 of 156**. Read its fill rate
+again. Because every field it declares is always populated, it scores **1.0000** —
+**the best number anything on this level reports** — on the log that answers
+nothing.
+
+The only configuration that answers *why* for every step keeps every prompt and
+every payload in plain text at a 4,096-byte cap, and costs **2.90x** the bytes of
+the reference. That is the trade, priced. It is not a recommendation.
+
+### 10. Two settings with no default anywhere
+
+`on_overflow` and `redact` are required, at every level of the stack, for every
+implementation including both controls. There is no fallback and no "sensible
+default", because every pipeline in the world already decides both of them
+silently: a cap that truncates rather than drops, and a redaction that hashes
+rather than removes. Those two unwritten choices are worth 81 reconstructions and
+0.1406 of the number on the dashboard, in opposite directions.
+
+`fields` is required when `use = event_log`, for the same reason L5 requires an
+allow-list: a schema with no declared fields is either everything or nothing, and
+which one it is decides whether the level reconstructs 156 decisions or 0.
+
+---
+
 ## Repo layout
 
 ```
@@ -1515,9 +1741,19 @@ src/arc_ops/
       blast.py                       five self-reported numbers against the sixth
       kill.py                        the kill, the partial state, and the L0 door
       demo.py                        every measurement, printed
-    l6_audit_trails/ ... l8_incident_response/     placeholders that raise
+    l6_audit_trails/
+      decide.py                      six scoring terms, the argmax, is_fragile()
+      runs.py                        24 hand-written runs, 156 decisions, the margins
+      fields.py                      15 fields, the ladder, the ten review questions
+      journal.py                     append-only, hash-chained, and what it misses
+      recorder.py                    event_log | summary_log | none, and one_record()
+      replay.py                      the reconstructor, and it can see nothing else
+      retention.py                   the L0 door: a retry writes a second record
+      complete.py                    every width, every rule, every cap; the controls
+      demo.py                        every measurement, printed
+    l7_queues/ ... l8_incident_response/           placeholders that raise
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               895 tests, no network, no model
+tests/                               1,061 tests, no network, no model
 ```
 
 ## Honest scope
@@ -1577,5 +1813,23 @@ permitted request, a kill on violation is a retry source and therefore an L0
 problem, closing one route can push an effect down a worse one, and **every number
 a sandbox can report about itself improves monotonically as it narrows while the
 harm does not.**
+
+The L6 corpus is 24 hand-written runs and 156 decisions, and the decision is six
+integer terms and an argmax — not a model, and nowhere near as hard a decision as
+a real one. The byte costs of the fifteen fields are declared constants, so a
+record size is exact for this fixture and is not a serialiser measurement; the
+irreversible actions are labelled by hand; and nothing here reads a clock or a
+file, which `one_record()` proves by parsing the package. Deliberately, the
+reconstruction is scored by code whose entire import list is the field table and
+the scoring function, so it cannot see the corpus. What *is* real and portable: a
+reconstruction needs the candidate set and almost nobody logs it, the fields you
+must redact are the fields that carry the reasons, hashing and dropping a field
+destroy the same information and report opposite completeness, a per-record size
+cap is a filter that selects against exactly the steps that matter, a hash chain
+proves nobody edited the log and nothing at all about whether it is complete, a
+retried call writes a second record that L0's key does not cover, the coverage
+metric is maximised by writing the same decision down twice, and **every number a
+log reports about itself is a completeness number while the thing anybody wants
+from it is reconstructability, and the two are optimised by opposite settings.**
 
 MIT © Devanshu Biswas.

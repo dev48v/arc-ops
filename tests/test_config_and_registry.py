@@ -22,6 +22,7 @@ from arc_ops.levels.l2_cost_caps import CostPolicy
 from arc_ops.levels.l3_approval_gates import ApprovalPolicy
 from arc_ops.levels.l4_determinism import ReplayPolicy
 from arc_ops.levels.l5_sandboxing import SandboxPolicy
+from arc_ops.levels.l6_audit_trails import AuditPolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
@@ -30,6 +31,7 @@ from arc_ops.registry import (
     build_l1_policy,
     build_l2_policy,
     build_l5_policy,
+    build_l6_policy,
     built_levels,
     spec_for,
 )
@@ -41,16 +43,17 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_six_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5]
+def test_exactly_seven_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5, 6]
     assert ApprovalPolicy is not None and ReplayPolicy is not None
-    assert SandboxPolicy is not None
+    assert SandboxPolicy is not None and AuditPolicy is not None
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
     assert spec_for(2).title == "Cost caps"
     assert spec_for(3).title == "Approval gates"
     assert spec_for(4).title == "Determinism & replay"
     assert spec_for(5).title == "Sandboxing"
+    assert spec_for(6).title == "Audit trails"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -143,7 +146,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [6, 7, 8])
+@pytest.mark.parametrize("index", [7, 8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -161,7 +164,7 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 3 and out.count("[built]") == 6
+    assert out.count("[planned]") == 2 and out.count("[built]") == 7
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
@@ -170,6 +173,7 @@ def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert "hard_abort" in out and "check_at" in out
     assert "intent_occurrence" in out and "unsorted iterations" in out
     assert "World.touch" in out and "unsandboxed deputies" in out
+    assert "Journal.write" in out and "reconstructor blind" in out
 
 
 def test_the_package_declares_a_version():
@@ -496,4 +500,132 @@ def test_the_l5_policy_serialises_for_the_cli():
                 "allow_network", "propagate_identity", "kill_on_violation",
                 "trials", "enforcing", "improvises", "transitive_reachable",
                 "understated_by", "uncovered_deputies"):
+        assert key in d
+
+
+# --------------------------------------------------------------------- L6 wiring
+def _l6(use="event_log", **settings):
+    base = {
+        "on_overflow": "truncate_largest",
+        "redact": "hash",
+        "fields": ["step", "action", "candidates"],
+    }
+    base.update(settings)
+    return build_l6_policy({"l6_audit_trails": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l6_policy():
+    policy = build(6, load(DEFAULT_PATH))
+    assert isinstance(policy, AuditPolicy)
+    assert policy.use == "event_log"
+    assert policy.on_overflow == "truncate_largest"
+    assert policy.redact == "hash"
+    assert len(policy.fields) == 15
+    assert policy.max_bytes == 512
+    assert policy.recording is True
+
+
+def test_the_overflow_rule_has_no_default_anywhere_in_the_stack():
+    """Every logging pipeline has a cap and none of them writes down what it
+    does at the cap."""
+    with pytest.raises(KeyError):
+        build_l6_policy({"l6_audit_trails": {"use": "event_log",
+                                             "settings": {"redact": "hash",
+                                                          "fields": ["action"]}}})
+
+
+def test_the_redaction_setting_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l6_policy({"l6_audit_trails": {"use": "event_log",
+                                             "settings": {"on_overflow": "drop_last",
+                                                          "fields": ["action"]}}})
+
+
+def test_dropping_the_whole_record_is_legal_but_has_to_be_chosen_out_loud():
+    assert _l6(on_overflow="drop_record").on_overflow == "drop_record"
+    with pytest.raises(KeyError):
+        _l6(on_overflow="sample")
+
+
+def test_keeping_a_prompt_in_plain_text_is_selectable_because_people_ship_it():
+    assert _l6(redact="none").redact == "none"
+    with pytest.raises(KeyError):
+        _l6(redact="mask")
+
+
+def test_the_event_log_option_requires_a_declared_schema():
+    with pytest.raises(KeyError):
+        build_l6_policy({"l6_audit_trails": {"use": "event_log",
+                                             "settings": {"on_overflow": "drop_last",
+                                                          "redact": "hash"}}})
+    # the controls do not need one, because they do not read it
+    control = build_l6_policy({"l6_audit_trails": {"use": "summary_log",
+                                                   "settings": {"on_overflow": "drop_last",
+                                                                "redact": "hash"}}})
+    assert control.fields == ()
+
+
+def test_both_l6_controls_still_have_to_state_the_settings_they_ignore():
+    """Otherwise a control row and a recording row are two different experiments."""
+    for use in ("summary_log", "none"):
+        with pytest.raises(KeyError):
+            build_l6_policy({"l6_audit_trails": {"use": use,
+                                                 "settings": {"redact": "hash"}}})
+        with pytest.raises(KeyError):
+            build_l6_policy({"l6_audit_trails": {"use": use,
+                                                 "settings": {"on_overflow": "drop_last"}}})
+
+
+def test_an_unknown_l6_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l6(use="syslog")
+
+
+def test_a_schema_naming_an_unknown_field_is_refused():
+    with pytest.raises(KeyError):
+        _l6(fields=["action", "stack_trace"])
+
+
+def test_a_record_cap_of_zero_is_refused_rather_than_writing_nothing_silently():
+    with pytest.raises(ValueError):
+        _l6(max_bytes=0)
+
+
+def test_the_policy_reports_the_terms_it_declares_and_cannot_read():
+    policy = build(6, load(DEFAULT_PATH))
+    assert sorted(policy.usable_terms()) == ["model", "policy", "prior"]
+    assert sorted(policy.blind_terms()) == ["evidence", "goal", "tool"]
+    raw = build_l6_policy({"l6_audit_trails": {
+        "use": "event_log",
+        "settings": {"on_overflow": "truncate_largest", "redact": "none",
+                     "fields": list(policy.fields), "max_bytes": 4096}}})
+    assert raw.blind_terms() == ()
+    assert len(raw.usable_terms()) == 6
+
+
+def test_only_the_recording_policy_writes_anything():
+    assert _l6().execute()["records_written"] > 0
+    control = build_l6_policy({"l6_audit_trails": {"use": "none",
+                                                   "settings": {"on_overflow": "drop_last",
+                                                                "redact": "hash"}}})
+    assert control.execute()["records_written"] == 0
+    assert control.recording is False
+
+
+def test_the_named_control_records_outcomes_and_reconstructs_nothing():
+    control = build_l6_policy({"l6_audit_trails": {"use": "summary_log",
+                                                   "settings": {"on_overflow": "drop_last",
+                                                                "redact": "hash"}}})
+    row = control.execute()
+    assert row["records_written"] == 24
+    assert row["field_fill_rate"] == 1.0
+    assert row["reconstructed"] == 0
+
+
+def test_the_l6_policy_serialises_for_the_cli():
+    d = _l6().as_dict()
+    for key in ("use", "on_overflow", "redact", "fields", "declared", "max_bytes",
+                "recording", "declared_bytes_per_record", "usable_terms",
+                "blind_terms", "records_written", "field_fill_rate",
+                "reconstruction_rate", "incident_rate"):
         assert key in d

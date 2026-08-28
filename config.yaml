@@ -295,14 +295,58 @@ l5_sandboxing:
     trials: 40
 
 # ---------------------------------------------------------------------------
-# L6 -- Audit trails         PLANNED
+# L6 -- Audit trails         BUILT
 #   event_log (default) | summary_log | none
+#
+# Completeness and reconstructability are different quantities, they are
+# optimised by opposite decisions, and every metric a log reports about itself
+# measures the first one. At the settings below the log writes a record for all
+# 156 decisions, verifies its hash chain, reports a field-fill rate of 0.8829 --
+# and reconstructs 84 of them: 81.40% of the decisions nobody will ask about and
+# 36.84% of the thirty-eight irreversible ones. Both controls are here.
+# `summary_log` records outcomes but not inputs, reconstructs 0 of 156, and
+# scores the best field-fill rate on the whole level (1.0000) doing it. `none`
+# is no log at all.
+#
+# 🔴 The three sensitive fields are three of the six scoring terms. That is the
+# level: the fields you have to redact are the fields that explain the decision,
+# and they are also the fields a per-record size cap reaches for first.
 # ---------------------------------------------------------------------------
 l6_audit_trails:
   use: event_log
   settings:
-    path: .arc_ops/audit.jsonl
-    record_inputs: true
+    # No default. truncate_largest | drop_last | drop_record. What the pipeline
+    # does when a record does not fit max_bytes, which every pipeline decides
+    # and none of them writes down.
+    #
+    # 🔴 Measured on the raw log at the cap below, the three reconstruct 101,
+    # 101 and 20 of 156. The first two CANNOT lower the reconstruction at any
+    # width -- the ladder is bytes-ascending, so the field a cap reaches for is
+    # always the newest one -- and `drop_record` is therefore the only setting
+    # here whose own coverage number falls far enough for anybody to notice.
+    on_overflow: truncate_largest
+    # No default either. none | hash | drop. What happens to goal, tool_result
+    # and retrieved_docs -- the three sensitive fields, which are three of the
+    # six terms.
+    #
+    # 🔴 `hash` and `drop` destroy IDENTICAL information: the field is unusable
+    # either way. `hash` reports a field-fill rate 0.1406 higher for it, because
+    # a hashed field is still a populated field, and buys exactly 0 extra
+    # reconstructions. `none` is the only setting that ever answers "why", and
+    # it does that by keeping every prompt and payload in plain text at 1.59x
+    # the bytes.
+    redact: hash
+    # Required when use = event_log: a schema with no declared fields is either
+    # everything or nothing. All fifteen are named here, in ladder order --
+    # cheapest first, which is the order a log really grows. The last three are
+    # the ones that carry a reason, and under redact: hash they cost 5,264 bytes
+    # a run and buy zero reconstructions.
+    fields: [step, model_version, policy_version, run_id, outcome, actor, tool_name, action, prev_choice, ts, target, candidates, goal, tool_result, retrieved_docs]
+    # The per-record cap. A full record is 1,118 bytes, so 512 really does bite.
+    # 🔴 Kept raw, this one integer moves the reconstruction from 0 to 156 across
+    # the sweep. Redacted, it stops mattering at 384 -- once the reasons are
+    # hashed the cap has nothing left to save.
+    max_bytes: 512
 
 # ---------------------------------------------------------------------------
 # L7 -- Queues & concurrency PLANNED
