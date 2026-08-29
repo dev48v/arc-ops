@@ -23,7 +23,9 @@ python -m arc_ops.levels.l2_cost_caps.demo     # every L2 number below, recomput
 python -m arc_ops.levels.l3_approval_gates.demo # every L3 number below, recomputed
 python -m arc_ops.levels.l4_determinism.demo   # every L4 number below, recomputed
 python -m arc_ops.levels.l5_sandboxing.demo    # every L5 number below, recomputed
-python -m pytest -q                            # 895 tests, no network, no model
+python -m arc_ops.levels.l6_audit_trails.demo  # every L6 number below, recomputed
+python -m arc_ops.levels.l7_queues.demo        # every L7 number below, recomputed
+python -m pytest -q                            # 1,270 tests, no network, no model
 ```
 
 ---
@@ -39,7 +41,7 @@ python -m pytest -q                            # 895 tests, no network, no model
 | **4** | **Determinism & replay** | Can I re-run this transcript and get the same decisions? | ✅ **built** |
 | **5** | **Sandboxing** | What can this agent reach when it is wrong? | ✅ **built** |
 | **6** | **Audit trails** | Can I reconstruct *why it did that* from logs alone? | ✅ **built** |
-| 7 | Queues & concurrency | Two agents, one resource. Who wins, and does the state survive? | planned |
+| **7** | **Queues & concurrency** | Two agents, one resource. Who wins, and does the state survive? | ✅ **built** |
 | 8 | Incident response | How fast does a wrong agent actually stop? | planned |
 
 `config.yaml` names an implementation for all nine today. Selecting an unbuilt
@@ -48,7 +50,7 @@ failure mode this whole series exists to remove.
 
 ```bash
 arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail, L6 log
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail, L6 log, L7 queue
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
@@ -56,6 +58,7 @@ arc-ops l3         # run every L3 measurement
 arc-ops l4         # run every L4 measurement
 arc-ops l5         # run every L5 measurement
 arc-ops l6         # run every L6 measurement
+arc-ops l7         # run every L7 measurement
 ```
 
 ---
@@ -1681,6 +1684,258 @@ which one it is decides whether the level reconstructs 156 decisions or 0.
 
 ---
 
+## L7 — Queues & concurrency
+
+L6 reconstructs why *one* agent did what it did. Nothing in it says what happens
+when there are six of them pulling from the same queue.
+
+The whole level in one sentence: **every number a queue reports is denominated in
+deliveries, and a delivery is not an execution.**
+
+```
+$ arc-ops l7
+
+   workers  deliveries  redeliv expiries  deadltr      dup     once  lost upd  makespan
+   1               483      243      289       46      218      194         0     18113
+   6               483      243      289       46      218      194       377      3048
+   12              483      243      289       46      218      194       842      1555
+   24              483      243      289       46      218      194      1710       801
+   25              481      241      286       45      216      194      1764       766
+
+   the broker's report is IDENTICAL across the first 24 widths.
+   the first width where any broker number moves is 25, and it is the same
+   width as the first time two workers run one message at once.
+```
+
+240 tasks, 8 shared resources, 4 tenants, and a service time with a tail: 77% of
+the corpus takes 4 to 18 ticks and the rest takes three to six times that. Every
+task is a read-modify-write, which is the smallest shape of work an interleaving
+can corrupt. Every run is scored against `serial_truth()` - the corpus applied one
+task at a time, with nothing overlapping - and never against a log the run wrote
+about itself.
+
+The level is a simulation, and for this one the claim needs checking harder than
+usual, because a package about concurrency that used real threads could not be
+reproduced twice. `one_lease()` parses all eleven modules with `ast` and reports
+**0** imports of `threading`/`asyncio`/`multiprocessing`/`queue`/`time`/`random`/
+`socket`, **0** calls to a clock, a real lock, `open()` or `eval()`, **0**
+module-level imports of `os`/`io`/`ast`, **0** unsorted set/dict iterations,
+exactly **one** call site that takes a message off the queue and exactly **one**
+that changes the world. Every interleaving here is a schedule an integer decided.
+
+### 1. THE HEADLINE — the broker's report is invariant to the thing that breaks it
+
+Hold the corpus, the lease and the redelivery limit. Change only how many workers
+drain the queue - which is the only thing that decides how much of the work
+overlaps, and therefore the only thing that decides how much of it corrupts.
+
+From **1 worker to 24**, the broker's entire report is byte-identical: 483
+deliveries, 243 redeliveries, 289 lease expiries, 46 dead letters, 219 false and
+24 true redeliveries, 218 duplicate applies, **194 tasks applied exactly once**.
+Over that same range the **lost updates go from 0 to 1,710** - about **74.35 per
+extra worker** - and the run finishes **22.61x** faster.
+
+There is no queue setting that reports this, because the quantity is not about
+messages. A lost update is two *different* messages on one resource, and a broker
+that serialised every message perfectly would still have every one of them.
+
+The first width at which any broker number moves is **25**, and that is exactly
+the first width at which two workers ever run one message at the same instant. The
+only concurrency a queue can see is concurrency *on one message* - the thing
+everybody worries about - and on this corpus it does not happen until the pool is
+wider than the queue is deep. **The double execution people fear is not the one
+they get.** All 218 duplicate applies below width 25 are sequential.
+
+One worker is the only correct width on the sweep, and it takes 18,113 ticks
+against 801.
+
+And a caution about the one number that looks like a damage total: the summed
+absolute `state_error` is **worst at one worker (5,038)** - the perfectly
+serialised run, with zero lost updates - and lowest at nine workers, which has
+606 of them. Duplicate applies add and lost updates subtract, so they cancel. A
+single "how wrong is the data" figure is not a damage measure when two failures
+have opposite signs.
+
+### 2. A dead letter is not a record that the work did not happen
+
+At the reference settings the dead-letter queue holds **46 messages and every one
+of them ran**. Not one of the 240 tasks failed to happen. The broker gave up on
+those messages because they took too long - which is to say, because the work was
+proceeding normally.
+
+The lease-free control is the mirror image. It reports **zero** dead letters,
+zero redeliveries and zero duplicates, and it is the only one of the two that
+loses work: **17 tasks never happened at all**, exactly the 17 whose execution
+died. The dead-letter count is anti-correlated with actual loss on this pair.
+
+And the queue is predictable in a way that makes the point sharper: the 46
+dead-lettered ids are **exactly** the 46 tasks whose service time exceeds the
+lease. You can compute the dead-letter queue before running anything, and it holds
+zero failures.
+
+Two more numbers from the same run: **264** acknowledgements arrived after their
+lease had already gone - the worker cannot find that out before it writes - and
+the broker's peak in-flight count is **9 against 6 workers**, because a dead
+worker's lease outlives the worker.
+
+### 3. What a lease actually is
+
+A lease expiring means the worker did not acknowledge, and there are exactly two
+reasons for that: it died, or it is still working. The broker cannot tell them
+apart, because the difference is in the future.
+
+**90.12%** of the reference run's redeliveries are *false* - the worker was alive
+and about to finish. That share is a property of the **service-time distribution**
+and the crash rate does not appear in it anywhere: on an idle, crash-free system
+every task slower than the lease is still redelivered, and `redelivery_floor(30)`
+returns 46 without running anything.
+
+```
+   lease   slow>L  redeliv    false  deadltr      dup     once  lost upd  makespan
+   30          46      243      219       46      218      194       377      3048
+   60          16       95       76       16       76      224       225      1977
+   96           2       21        4        0        4      238       176      1019
+   108          0       17        0        0        0      240       170       948
+   360          0       17        0        0        0      240       161      1200
+```
+
+Every number the broker reports improves monotonically as the lease grows. The
+safe value is the **maximum** service time (108), **not a percentile**: set at the
+observed p99 of 96 the run still duplicates 4 applies, because two tasks are over
+it and two is enough. A maximum is not a statistic you can estimate from a sample.
+
+And a longer lease is not free. Past 108 the makespan turns back **up** - 948 at
+108, 1,200 at 360 - because every crashed worker's message waits the whole lease
+before anybody notices. The lease is simultaneously the false-redelivery threshold
+and the crash-recovery delay, and the two want opposite values.
+
+No lease fixes a lost update. The lowest count anywhere on the sweep is 161, and
+the lease-free control has 158.
+
+### 4. THE INVERSION — the lock delivers its guarantee and takes the run with it
+
+One advisory lock per resource, taken before the read and released after the
+write. It is correct: **377 lost updates become 0.** Exactly the promise.
+
+```
+   lock                lost upd       dup      once     never   deadltr   redeliv  state err  makespan
+   none                     377       218       194         0        46       243       1163      3048
+   advisory + block           0       321       153         0        58       351       7038      7225
+   advisory + skip            0        20       167        60        95       640        943       989
+```
+
+The world ends up **6.05x further from the truth**, tasks applied exactly once
+fall **194 to 153**, and the run takes **2.37x** longer. The mechanism is one line
+of the tick loop: **the visibility timeout starts when the message is received,
+not when the work starts.** A worker blocked on a lock is a worker holding a
+message whose lease is running underneath it. Contention becomes lease expiry
+(+108 redeliveries), lease expiry becomes redelivery, and redelivery past the
+limit becomes a dead letter (+12).
+
+`on_conflict: skip` removes the blocking - 23,327 blocked worker-ticks become
+zero, and the makespan drops below the unlocked run - by handing the message
+straight back. The delivery count still goes up, so a contended message reaches
+the limit without a single worker having failed at anything: **60 of 240 tasks
+never happen.**
+
+The lock *is* safe at a long enough lease. Without it the first clean lease is 108
+- the longest task. With it the first clean lease is **480, 4.44x longer**,
+because the lease now has to cover the waiting as well as the work, and the
+waiting is a property of the contention rather than of the task. It is not a
+number anybody can look up. Even there, correctness costs **2.10x** the best
+makespan.
+
+### 5. The redelivery limit is L1's `max_retries` wearing a queue's clothes
+
+```
+   max_redel    deadltr    dl ran       dup      once     never   lost upd   makespan
+   1                 46        46        42       198         0        213       1300
+   5                 46        46       218       194         0        377       3048
+   20                46        46       859       194         0        985       9521
+   50                46        46      2144       194         0       2211      22443
+```
+
+The dead-letter count it is named after is **flat at 46 for every limit from 1 to
+50**, and the tasks applied exactly once are flat at **194** from limit 2. Over
+the same range the duplicate applies go up **51.05x**, the lost updates 10.4x and
+the run takes **17.26x** longer. The knob moves the damage and nothing else - the
+same shape L1 found when it swept `max_retries` and the fleet ceiling saturated
+at 3.
+
+Turning it off entirely loses 17 tasks and **still writes 59 dead letters, 42 of
+which had already run.**
+
+### 6. Fair share is fair in rate, and the work is not divided by tenant
+
+```
+   scheduler       p50      p99 makespan  irreversible p99   spread   per-tenant p99
+   fifo            455     1199     3048              1169       36   acme 1164 borealis 1199 corvus 1169 delta 1163
+   fair            442     1938     2971              1908     1440   acme 1981 borealis 1029 corvus  864 delta  541
+```
+
+Round-robin across tenants makes the per-tenant p99 spread **40x worse** - 36
+ticks under plain arrival order, 1,440 under fair share. On a finite burst, equal
+*rate* means the small tenants finish early and the large one finishes last, so
+equal rate maximises the spread in completion time rather than minimising it. The
+scheduler named fair loses to FIFO on the fairness metric.
+
+It also makes the p99 of the **irreversible** work **1.63x worse** (1,169 to
+1,908), because the urgent work is spread by *kind* - acme 30, borealis 11,
+corvus 16, delta 6 - and the fairness is divided by tenant.
+
+### 7. The L0 door, and the assertion the measurement corrected
+
+L0's key names the intent, so it sees a redelivered message coming: **218 of 218
+duplicate applies suppressed.** A lost update is two distinct intents, so no key
+could relate them. The lock is the mirror image.
+
+```
+   L0 key   lock           dup  suppressed  lost upd  state err   correct
+   False    False          218           0       377       1163     False
+   True     False            0         218       159       1818     False
+   False    True           321           0         0       7038     False
+   True     True             0         321         0          0      True
+```
+
+**Exactly one cell of four reaches the serial answer.** Neither mechanism is a
+superset of the other and neither alone is enough.
+
+The first draft of `dedupe.py` asserted that the key leaves the lost updates
+exactly where they were. It does not - 377 becomes 159 - and the measurement is
+what corrected the sentence. That is not the key finding a collision. It is the
+key removing 218 writes, and **exactly one lost update disappears per suppressed
+write**: a write that never happens cannot clobber one. Doing less work here makes
+the final state *further* from the truth, not nearer, because the cancellation
+goes with it: the state error rises **1,163 to 1,818**.
+
+On the lease-free control the same key suppresses **0** writes and changes
+nothing. There are no redeliveries there to dedupe. The mechanism is not wrong; it
+is answering a question that configuration never asks.
+
+### 8. THE CONTROLS
+
+```
+   use                   once       dup  lost upd     never   deadltr  state err   makespan   correct
+   none                   223         0       158        17         0       2127        815     False
+   lease                  194       218       377         0        46       1163       3048     False
+   advisory_lock          153       321         0         0        58       7038       7225     False
+```
+
+`none` is the control named in the spec: a lease-free worker pool over the same
+queue. It has the best latency on the level, the fewest lost updates of any
+configuration and an empty dead-letter queue - and it is the only one that
+permanently loses work. **Not one of the three reaches the serial answer.**
+
+### 9. Two settings with no default anywhere
+
+`lease_seconds` and `max_redeliveries` are required, at every level of the stack,
+for every implementation including both controls. `on_conflict` is required when
+`use = advisory_lock`, for the same reason L5 requires an allow-list: `block`
+keeps every task and pays 108 redeliveries, `skip` keeps every worker busy and
+loses 60 of 240 tasks, and there is no default that is not a decision.
+
+---
+
 ## Repo layout
 
 ```
@@ -1751,9 +2006,20 @@ src/arc_ops/
       retention.py                   the L0 door: a retry writes a second record
       complete.py                    every width, every rule, every cap; the controls
       demo.py                        every measurement, printed
-    l7_queues/ ... l8_incident_response/           placeholders that raise
+    l7_queues/
+      draw.py                        the high-bit generator and its three controls
+      work.py                        240 tasks, a service-time tail, the serial truth
+      broker.py                      the queue, the lease, redelivery, dead letters
+      locks.py                       one advisory lock per resource, and one_lease()
+      interleave.py                  the world, the version check, the lost update
+      execute.py                     the tick loop; three phases, one fixed order
+      latency.py                     percentiles, per tenant, and what fair costs
+      dedupe.py                      the L0 door, and the two-by-two it lands in
+      complete.py                    every sweep; the controls
+      demo.py                        every measurement, printed
+    l8_incident_response/            placeholder that raises
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               1,061 tests, no network, no model
+tests/                               1,270 tests, no network, no model
 ```
 
 ## Honest scope
@@ -1831,5 +2097,26 @@ retried call writes a second record that L0's key does not cover, the coverage
 metric is maximised by writing the same decision down twice, and **every number a
 log reports about itself is a completeness number while the thing anybody wants
 from it is reconstructability, and the two are optimised by opposite settings.**
+
+The L7 corpus is 240 generated tasks over 8 named resources, and the "work" is a
+read-modify-write of an integer: not a database, not a real broker, and not a
+model. The service times, the crash rolls and the resource skew are drawn from one
+seed, so the corpus is a fact rather than a fixture but it is still one corpus.
+There is no thread anywhere in the package and `one_lease()` proves it by parsing
+all eleven modules; every interleaving is a schedule an integer decided, which is
+what makes the numbers reproducible and is also the reason they are a
+demonstration rather than a benchmark of any real queue. What *is* real and
+portable: a lease expiring cannot distinguish a dead worker from a slow one, the
+share of redeliveries that are false is a property of the service-time tail and
+not of the crash rate, the safe visibility timeout is the maximum service time and
+not a percentile, a dead-letter queue is a record of the broker's beliefs and can
+contain only work that succeeded, the redelivery limit does not bound the
+dead-letter count, mutual exclusion on the message is not mutual exclusion on the
+resource, a worker blocked on a lock is burning a lease it is not using, an
+idempotency key and a lock are each blind to exactly the failure the other one
+removes, fairness in rate is not fairness in completion time, and **every counter a
+queue keeps is denominated in deliveries while the damage is denominated in
+interleavings, so the report is invariant across two dozen widths of the only
+setting that decides it.**
 
 MIT © Devanshu Biswas.

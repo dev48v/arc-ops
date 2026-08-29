@@ -20,6 +20,8 @@ from .levels.l5_sandboxing.demo import main as l5_demo
 from .levels.l5_sandboxing.policy import one_boundary
 from .levels.l6_audit_trails.demo import main as l6_demo
 from .levels.l6_audit_trails.recorder import one_record
+from .levels.l7_queues.demo import main as l7_demo
+from .levels.l7_queues.locks import one_lease
 from .registry import LEVELS, build
 
 
@@ -47,6 +49,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l4", help="run every L4 measurement")
     sub.add_parser("l5", help="run every L5 measurement")
     sub.add_parser("l6", help="run every L6 measurement")
+    sub.add_parser("l7", help="run every L7 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -107,6 +110,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                  len(book.usable_terms()), pen["modules"], len(pen["pen_call_sites"]),
                  ", ".join(pen["pen_functions"]), len(pen["forbidden_imports"]),
                  len(pen["unsorted_iterations"]), pen["the_reconstructor_is_blind"]))
+        queue = build(7, cfg)
+        print("l7 policy -> %s" % queue.as_dict())
+        gate = one_lease()
+        print("l7 lease %ds over %d workers redelivers %d task(s) on an idle "
+              "crash-free system; %d modules parsed, %d call site(s) taking a "
+              "message in %s, %d call site(s) changing the world in %s, %d "
+              "forbidden imports, %d unsorted iterations, no concurrency here: %s"
+              % (queue.effective_lease, queue.workers,
+                 queue.false_redelivery_floor(), gate["modules"],
+                 len(gate["door_call_sites"]), ", ".join(gate["door_functions"]),
+                 len(gate["write_call_sites"]), ", ".join(gate["write_functions"]),
+                 len(gate["forbidden_imports"]), len(gate["unsorted_iterations"]),
+                 gate["there_is_no_concurrency_here"]))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -122,6 +138,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l5_demo()
     if args.command == "l6":
         return l6_demo()
+    if args.command == "l7":
+        return l7_demo()
     parser.print_help()
     return 1
 

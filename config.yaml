@@ -349,14 +349,66 @@ l6_audit_trails:
     max_bytes: 512
 
 # ---------------------------------------------------------------------------
-# L7 -- Queues & concurrency PLANNED
+# L7 -- Queues & concurrency   BUILT
 #   lease (default) | advisory_lock | none
+#
+# Two agents, one resource. 240 tasks, 8 shared resources, 6 workers, and a
+# serial ground truth to score against -- because every counter a queue keeps is
+# denominated in DELIVERIES, and a delivery is not an execution.
+#
+# 🔴 Widen the worker pool from 1 to 24 and the broker's report does not move by
+# one unit: 483 deliveries, 243 redeliveries, 289 lease expiries, 46 dead
+# letters, 218 duplicate applies, 194 tasks applied exactly once, at every one
+# of the twenty-four widths. Over the same range the lost updates go from 0 to
+# 1,710 and the run finishes 22.61x faster. The only quantity that responds to
+# the concurrency is the one no queue can count.
+#
+# 🔴 The dead-letter queue at these settings holds 46 messages and every one of
+# them RAN. Not one of the 240 tasks failed to happen. The control -- `none`, a
+# lease-free worker pool over the same queue -- reports zero dead letters and is
+# the only one of the two that loses work: 17 tasks never happened at all.
 # ---------------------------------------------------------------------------
 l7_queues:
   use: lease
   settings:
+    # No default anywhere in the stack. The visibility timeout, in ticks. It is
+    # not a tuning parameter: it is the answer to "how long before I assume a
+    # worker is dead", asked of a system that cannot tell a dead worker from a
+    # slow one, because the difference is in the future.
+    #
+    # 🔴 90.12% of the redeliveries at this value are FALSE -- the worker was
+    # alive and about to finish. The first length that duplicates nothing is
+    # 108, which is the LONGEST task on the corpus, not the p99: set at the
+    # observed p99 of 96 the run still duplicates 4 applies, because two tasks
+    # are over it and two is enough. And a longer lease is not free either --
+    # every crashed worker's message waits the whole lease before anybody
+    # notices, so the makespan turns back up past 108.
     lease_seconds: 30
+    # No default either. How many times a message is redelivered before it is
+    # dead-lettered.
+    #
+    # 🔴 It reads like a safety limit and it is not one. From 1 to 50 the
+    # dead-letter count it is named after does not move off 46 and the tasks
+    # applied exactly once do not move off 194, while the duplicate applies go
+    # up 51.05x and the run takes 17.26x longer. This is L1's `max_retries`
+    # wearing a queue's clothes, and L1's finding holds: the knob was never a
+    # safety control.
     max_redeliveries: 5
+    # How many workers drain the queue. An ordinary setting, and the one that
+    # decides everything the broker cannot see. 1 is the only width on the sweep
+    # with zero lost updates, and it takes 22.61x longer than 24.
+    workers: 6
+    # fifo | fair. Arrival order, or round-robin across tenants.
+    # 🔴 `fair` makes the per-tenant p99 spread 40x WORSE (36 -> 1,440) and the
+    # p99 of the irreversible work 1.63x worse, because the urgent work is
+    # spread by kind and the fairness is divided by tenant.
+    scheduler: fifo
+    # Required when use = advisory_lock, ignored otherwise. block | skip.
+    # 🔴 The lock removes all 377 lost updates exactly as promised and leaves the
+    # world 6.05x further from the truth, because a worker blocked on a lock is
+    # a worker holding a message whose lease is still running. `skip` removes
+    # the blocking and loses 60 of 240 tasks outright.
+    on_conflict: block
 
 # ---------------------------------------------------------------------------
 # L8 -- Incident response    PLANNED

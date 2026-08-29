@@ -23,6 +23,7 @@ from arc_ops.levels.l3_approval_gates import ApprovalPolicy
 from arc_ops.levels.l4_determinism import ReplayPolicy
 from arc_ops.levels.l5_sandboxing import SandboxPolicy
 from arc_ops.levels.l6_audit_trails import AuditPolicy
+from arc_ops.levels.l7_queues import QueuePolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
@@ -32,6 +33,7 @@ from arc_ops.registry import (
     build_l2_policy,
     build_l5_policy,
     build_l6_policy,
+    build_l7_policy,
     built_levels,
     spec_for,
 )
@@ -43,10 +45,11 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_seven_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5, 6]
+def test_exactly_eight_levels_are_built_today():
+    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5, 6, 7]
     assert ApprovalPolicy is not None and ReplayPolicy is not None
     assert SandboxPolicy is not None and AuditPolicy is not None
+    assert QueuePolicy is not None
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
     assert spec_for(2).title == "Cost caps"
@@ -54,6 +57,7 @@ def test_exactly_seven_levels_are_built_today():
     assert spec_for(4).title == "Determinism & replay"
     assert spec_for(5).title == "Sandboxing"
     assert spec_for(6).title == "Audit trails"
+    assert spec_for(7).title == "Queues & concurrency"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -146,7 +150,7 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [7, 8])
+@pytest.mark.parametrize("index", [8])
 def test_every_unbuilt_level_raises_rather_than_no_ops(index):
     with pytest.raises(LevelNotBuilt):
         build(index, load(DEFAULT_PATH))
@@ -164,7 +168,7 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 2 and out.count("[built]") == 7
+    assert out.count("[planned]") == 1 and out.count("[built]") == 8
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
@@ -174,6 +178,7 @@ def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert "intent_occurrence" in out and "unsorted iterations" in out
     assert "World.touch" in out and "unsandboxed deputies" in out
     assert "Journal.write" in out and "reconstructor blind" in out
+    assert "no concurrency here" in out and "changing the world" in out
 
 
 def test_the_package_declares_a_version():
@@ -628,4 +633,127 @@ def test_the_l6_policy_serialises_for_the_cli():
                 "recording", "declared_bytes_per_record", "usable_terms",
                 "blind_terms", "records_written", "field_fill_rate",
                 "reconstruction_rate", "incident_rate"):
+        assert key in d
+
+
+# --------------------------------------------------------------------- L7 wiring
+def _l7(use="lease", **settings):
+    base = {"lease_seconds": 30, "max_redeliveries": 5}
+    base.update(settings)
+    return build_l7_policy({"l7_queues": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l7_policy():
+    policy = build(7, load(DEFAULT_PATH))
+    assert isinstance(policy, QueuePolicy)
+    assert policy.use == "lease"
+    assert policy.lease_seconds == 30
+    assert policy.max_redeliveries == 5
+    assert policy.workers == 6
+    assert policy.scheduler == "fifo"
+    assert policy.leasing is True
+    assert policy.locking is False
+
+
+def test_the_visibility_timeout_has_no_default_anywhere_in_the_stack():
+    """It is a guess about how long work takes, made before the work starts."""
+    with pytest.raises(KeyError):
+        build_l7_policy({"l7_queues": {"use": "lease",
+                                       "settings": {"max_redeliveries": 5}}})
+
+
+def test_the_redelivery_limit_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l7_policy({"l7_queues": {"use": "lease",
+                                       "settings": {"lease_seconds": 30}}})
+
+
+def test_both_l7_controls_still_have_to_state_the_settings_they_ignore():
+    """Otherwise a control row and an enforcing row are two different experiments."""
+    for use in ("advisory_lock", "none"):
+        with pytest.raises(KeyError):
+            build_l7_policy({"l7_queues": {"use": use,
+                                           "settings": {"max_redeliveries": 5}}})
+        with pytest.raises(KeyError):
+            build_l7_policy({"l7_queues": {"use": use,
+                                           "settings": {"lease_seconds": 30}}})
+
+
+def test_the_advisory_lock_option_requires_a_conflict_rule():
+    with pytest.raises(KeyError):
+        build_l7_policy({"l7_queues": {"use": "advisory_lock",
+                                       "settings": {"lease_seconds": 30,
+                                                    "max_redeliveries": 5}}})
+    locked = _l7(use="advisory_lock", on_conflict="skip")
+    assert locked.locking is True and locked.on_conflict == "skip"
+
+
+def test_skipping_on_a_conflict_is_legal_but_has_to_be_chosen_out_loud():
+    assert _l7(use="advisory_lock", on_conflict="block").on_conflict == "block"
+    with pytest.raises(KeyError):
+        _l7(use="advisory_lock", on_conflict="spin")
+
+
+def test_an_unknown_l7_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l7(use="sqs")
+
+
+def test_an_unknown_scheduler_is_an_error_not_a_fallback():
+    assert _l7(scheduler="fair").scheduler == "fair"
+    with pytest.raises(KeyError):
+        _l7(scheduler="sjf")
+
+
+def test_a_worker_pool_of_zero_is_refused():
+    with pytest.raises(ValueError):
+        _l7(workers=0)
+
+
+def test_a_negative_lease_or_limit_is_refused():
+    with pytest.raises(ValueError):
+        _l7(lease_seconds=-1)
+    with pytest.raises(ValueError):
+        _l7(max_redeliveries=-1)
+
+
+def test_the_config_can_select_the_lease_free_control():
+    control = _l7(use="none")
+    assert control.leasing is False
+    assert control.effective_lease == 0
+    assert control.false_redelivery_floor() == 0
+
+
+def test_the_control_still_states_the_lease_it_ignores():
+    """The number is kept so the two rows are comparable, and then not used."""
+    control = _l7(use="none", lease_seconds=30)
+    assert control.lease_seconds == 30 and control.effective_lease == 0
+
+
+def test_the_policy_reports_the_two_numbers_the_level_is_about():
+    policy = build(7, load(DEFAULT_PATH))
+    assert policy.false_redelivery_floor() == 46
+    row = policy.execute()
+    assert row["dead_letters"] == 46
+    assert row["lost_updates"] == 377
+
+
+def test_only_the_locking_policy_removes_the_lost_updates():
+    assert _l7().execute()["lost_updates"] > 0
+    assert _l7(use="advisory_lock", on_conflict="block").execute()["lost_updates"] == 0
+
+
+def test_the_control_is_the_only_policy_that_loses_a_task():
+    assert _l7(use="none").execute()["never_applied"] == 17
+    assert _l7().execute()["never_applied"] == 0
+
+
+def test_the_l7_policy_serialises_for_the_cli():
+    d = _l7().as_dict()
+    for key in ("use", "lease_seconds", "effective_lease", "max_redeliveries",
+                "workers", "on_conflict", "scheduler", "leasing", "locking",
+                "false_redelivery_floor", "deliveries", "redeliveries",
+                "dead_letters", "dead_lettered_but_applied",
+                "applied_exactly_once", "duplicate_applies", "lost_updates",
+                "never_applied", "state_error", "correct", "makespan"):
         assert key in d
