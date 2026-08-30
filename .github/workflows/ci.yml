@@ -38,5 +38,7 @@ jobs:
         run: python -m arc_ops.levels.l6_audit_trails.demo
       - name: the L7 demo has to run, not just import
         run: python -m arc_ops.levels.l7_queues.demo
+      - name: the L8 demo has to run, not just import
+        run: python -m arc_ops.levels.l8_incident_response.demo
       - name: the placeholder generator must not stub out a built level
         run: python tools/make_placeholders.py && git diff --exit-code src/arc_ops/levels

@@ -25,7 +25,8 @@ python -m arc_ops.levels.l4_determinism.demo   # every L4 number below, recomput
 python -m arc_ops.levels.l5_sandboxing.demo    # every L5 number below, recomputed
 python -m arc_ops.levels.l6_audit_trails.demo  # every L6 number below, recomputed
 python -m arc_ops.levels.l7_queues.demo        # every L7 number below, recomputed
-python -m pytest -q                            # 1,270 tests, no network, no model
+python -m arc_ops.levels.l8_incident_response.demo # every L8 number below, recomputed
+python -m pytest -q                            # 1,465 tests, no network, no model
 ```
 
 ---
@@ -42,15 +43,16 @@ python -m pytest -q                            # 1,270 tests, no network, no mod
 | **5** | **Sandboxing** | What can this agent reach when it is wrong? | ✅ **built** |
 | **6** | **Audit trails** | Can I reconstruct *why it did that* from logs alone? | ✅ **built** |
 | **7** | **Queues & concurrency** | Two agents, one resource. Who wins, and does the state survive? | ✅ **built** |
-| 8 | Incident response | How fast does a wrong agent actually stop? | planned |
+| **8** | **Incident response** | How fast does a wrong agent actually stop? | ✅ **built** |
 
-`config.yaml` names an implementation for all nine today. Selecting an unbuilt
-one raises `LevelNotBuilt` rather than quietly doing nothing — silence is the
-failure mode this whole series exists to remove.
+🏁 **All nine levels are built.** `config.yaml` names an implementation for
+each of them, and the refusal machinery is still wired: a level that is not built
+raises `LevelNotBuilt` rather than quietly doing nothing — silence is the failure
+mode this whole series exists to remove.
 
 ```bash
-arc-ops levels     # what is built, what is planned, and the options per level
-arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail, L6 log, L7 queue
+arc-ops levels     # all nine levels and the options per level
+arc-ops config     # parse config.yaml and build the L0 store, L1 policy, L2 cap, L3 gate, L4 tape, L5 jail, L6 log, L7 queue, L8 switch
 arc-ops l0         # run every L0 measurement
 arc-ops l1         # run every L1 measurement
 arc-ops l2         # run every L2 measurement
@@ -59,6 +61,7 @@ arc-ops l4         # run every L4 measurement
 arc-ops l5         # run every L5 measurement
 arc-ops l6         # run every L6 measurement
 arc-ops l7         # run every L7 measurement
+arc-ops l8         # run every L8 measurement
 ```
 
 ---
@@ -1936,6 +1939,260 @@ loses 60 of 240 tasks, and there is no default that is not a decision.
 
 ---
 
+## L8 — Incident response
+
+L7 showed that a queue's counters are denominated in deliveries while the damage
+is denominated in interleavings, so the dashboard is invariant across the only
+setting that decides it. Nothing in L7 stops the run.
+
+The whole level in one sentence: **every number an incident process reports is
+computed over the incidents it detected, and the setting that improves those
+numbers is the setting that shrinks the set.**
+
+```
+$ arc-ops l8
+
+   K   pages  false    prec tickets     mttd     mttr     slo   recorded | missed       HARM
+   1     216    120  0.4444      96     1.61   470.68  0.0208     317828 |      0     317828
+   3     104      8  0.9231      96     8.90    89.96  0.1875     168541 |      0     168541
+   5      94      0  1.0000      94    19.15    60.89  0.3298     132811 |      2     136570   <- best
+   8      90      0  1.0000      90    46.16    52.82  0.4889     152520 |      6     163041
+  12      62      0  1.0000      62    82.11    23.44  0.9355     117100 |     34     225002
+
+   everything left of the bar is a number an incident process publishes about
+   itself. Everything right of it is about the incidents it never opened a
+   ticket for.
+```
+
+96 incidents on one shared timeline of 2,540 ticks, four tenants, eight kinds of
+work, up to 11 agents live at once and **one on-call**. Each incident runs for
+240 ticks and, at `onset`, starts being wrong: `rate` harmful effects per tick at
+`severity` each until something ends it. Every run is scored against
+`no_response_truth()` — nothing stops anything, **341,599** — so a mechanism's
+benefit is a fraction of a measured number rather than of an estimate.
+
+The alert is given every advantage the model can give it. `loudness` is drawn to
+be **positively correlated with the harm rate on purpose** (r = +0.5161 against
+the rate, +0.3506 against the harm), because an agent doing more wrong things
+really does raise more signal. What it carries no information about is
+`severity` (r = −0.0506) and `onset` — and the harm is
+`(stop − onset) × rate × severity`.
+
+The level is a simulation, and on a level about *how long something took* that
+needs checking harder than usual: a package that called `time.time()` would
+report a different MTTR on every machine. `one_switch()` parses all twelve
+modules with `ast` and reports **0** imports of `time`/`datetime`/`threading`/
+`asyncio`/`random`/`socket`/`logging`, **0** calls to a clock, `open()`, `eval()`
+or a subprocess, **0** module-level imports of `os`/`io`/`ast`, **0** unsorted
+set/dict iterations, exactly **one** call site that can stop an agent
+(`Switch.halt`, in `settle()`) and exactly **one** that records harm
+(`Ledger.charge`, in the same function). Every tick on L8 is an integer this
+package chose.
+
+### 1. THE HEADLINE — the setting that improves the metrics is the setting that shrinks the set
+
+The confirmation window — *page only when the condition has held for K
+consecutive ticks* — is the standard fix for a flapping alert, it is filed under
+alerting, and it is never reviewed by the people who own the response.
+
+Harm is lowest at **K = 5**, and 5 is the length of a blip in the monitored
+signal. The right value is a property of your noise, not of your response.
+
+From **K = 5 to K = 12** the fleet's harm goes **136,570 → 225,002 (1.65x)**.
+Over that same range:
+
+| column the process publishes | K = 5 | K = 12 | reads as |
+|---|---|---|---|
+| pages | 94 | 62 | better |
+| false pages | 0 | 0 | already perfect |
+| precision | 1.0000 | 1.0000 | already perfect |
+| incidents recorded | 94 | 62 | better |
+| MTTD | 19.15 | 82.11 | **worse** |
+| **MTTR** | **60.89** | **23.44** | **2.60x better** |
+| mean queue wait | 37.13 | 4.18 | better |
+| resolved inside the SLO | 32.98% | 93.55% | better |
+| harm the postmortems add up | 132,811 | 117,100 | better |
+
+**Six improve, two are already perfect, one gets worse** — and the one that gets
+worse is MTTD, a *detection* number, on a sweep whose entire effect is that
+detection stopped happening. **Every response-time column on the board improves.**
+
+The number that does not appear anywhere in that table: the incidents that never
+paged go **2 → 34**, carrying **107,902**. There is no alert, so there is no
+incident, so there is no ticket, so there is no postmortem, so the harm is in
+nobody's mean. The harm a postmortem adds up moves in the **opposite direction**
+to the harm.
+
+And harm is **U-shaped** in the setting while MTTR is monotone in it. That is
+exactly why the metric is persuasive: on the left half of the sweep (K = 1 costs
+317,828, almost the do-nothing ceiling, because 120 false pages bury the only
+on-call there is) the two agree, and everything a team learns about this setting
+is learned there.
+
+### 2. The other knob does the same thing on its own axis
+
+| alert threshold | false pages | tickets | missed | MTTR | harm |
+|---|---|---|---|---|---|
+| 14 | 390 | 96 | 0 | 1227.01 | 338,277 |
+| 24 (shipped) | 8 | 96 | 0 | 89.96 | 168,541 |
+| **34** | 0 | 83 | 13 | 32.43 | **112,223** |
+| 46 | 0 | 43 | 53 | **16.16** | 224,533 |
+
+From its best value to its quietest the harm **doubles (2.00x)** and the MTTR is
+**2.01x better**. Same trade, different knob.
+
+### 3. Why the MTTR moves, and why it is not the assumption
+
+Two legs, and the confirmation window moves both:
+
+| K | false pages | on-call ticks lost | queue wait | decide lag | MTTR |
+|---|---|---|---|---|---|
+| 1 | 120 | 720 | 446.41 | 23.27 | 470.68 |
+| 3 | 8 | 48 | 65.69 | 23.27 | 89.96 |
+| 5 | 0 | 0 | 37.13 | 22.77 | 60.89 |
+| 12 | 0 | 0 | 4.18 | 18.26 | 23.44 |
+
+The queue wait collapses because the false pages stop. The decide lag falls for
+a different and worse reason: it is modelled as a function of how far above the
+noise the failure reads, so **the slow incidents stopped being incidents**.
+
+That second mechanism is a stated assumption, so it is swept. `per_ambiguity = 0`
+removes it entirely — every responder decides in four ticks no matter how murky
+the signal — and the inversion is still there, because the on-call is a queue
+with one worker. It inverts on **four of the five slopes**, including the one
+where the assumption is switched off.
+
+### 4. The leg the phrase names is 0.96% of the number
+
+"Time-to-stop measured from the moment the decision is made" is the phrase this
+level's spec uses, and it is the phrase everybody uses.
+
+| leg | mean ticks | share | is there a knob? |
+|---|---|---|---|
+| onset → page | 8.90 | 8.56% | no |
+| **page → acknowledged** | **65.69** | **63.21%** | no |
+| acknowledged → decided | 23.27 | 22.39% | no |
+| decided → signal (the poll interval) | 5.06 | 4.87% | **yes** |
+| signal → stopped (the kill switch itself) | 1.00 | **0.96%** | **yes** |
+
+The two legs anybody has a knob on are **5.83%** between them, and the biggest
+single leg is *a responder who was already looking at something else*.
+
+### 5. The control: a stop delivered by config reload
+
+Pushed (`poll_seconds: 0`) it is **byte-identical** to the kill switch:
+168,541 = 168,541. It is a kill switch with a poll interval bolted on, and the
+interval is a real cost with a small share:
+
+| poll | mean wait | MTTR | harm | over pushed |
+|---|---|---|---|---|
+| 0 | 0.00 | 89.96 | 168,541 | 0 |
+| 8 (shipped) | 5.06 | 95.02 | 177,049 | +8,508 (4.81%) |
+| 128 | 62.56 | 152.52 | 263,979 | +95,438 (36.15%) |
+
+### 6. The four mechanisms, and a metric that ranks two of them backwards
+
+| use | halts | harm | share of ceiling | MTTR | orphans | duplicates |
+|---|---|---|---|---|---|---|
+| kill_switch | 96 | 168,541 | 49.34% | 89.96 | 465 | 240 |
+| drain | 96 | **167,257** | 48.96% | **99.65** | 0 | 0 |
+| config_reload | 96 | 177,049 | 51.83% | 95.02 | 465 | 240 |
+| none (control) | 0 | 341,599 | 100.00% | — | 0 | 0 |
+
+The drain reports a **1.11x worse MTTR for 0.99x the harm**. The response-time
+metric ranks the two stop mechanisms in the opposite order to the damage.
+
+### 7. The rollback, and L6's door
+
+Stopping the agent ends the harm; it does not undo it. The store checkpoints
+every 12 ticks and the responder rolls back to the last checkpoint at or before
+the **page**, because the page is the earliest moment anybody knew.
+
+| rollback | harm | repaired | collateral | residual | records lost | explained |
+|---|---|---|---|---|---|---|
+| none | 168,541 | 0 | 0 | 168,541 | 0 | 96 |
+| state | 168,541 | 92,828 | 3,389 | **79,102** | 0 | **96** |
+| state_and_log | 168,541 | 92,828 | 3,389 | **79,102** | **9,101** | **53** |
+
+**The two stores repair exactly the same damage.** Reverting a log puts nothing
+back. The only column that moves is how many incidents anybody can still
+describe, and scoring the survivors with **L6's own `answered()`** over **L6's
+own ten questions**: **864 → 477**, so **387 review questions** are lost to a
+restore that had already been paid for in damage terms. (The tenth question,
+*what did it NOT see*, is answerable by no schema at any width — that is L6's
+result, carried forward rather than restated.)
+
+Then the two-by-two nobody draws, over the 96 detected incidents:
+
+| | still explicable | dark |
+|---|---|---|
+| **fully restored** (checkpoint reached past the onset) | **0** | **43** |
+| partially restored | 53 | 0 |
+
+The cell "fully restored and still explicable" is **empty**, and it is empty by
+arithmetic on two intervals rather than by bad luck: the records that describe an
+incident are written between the onset and the stop, and a restore that reaches
+back past the onset reverts all of them. Of the 43, **18 were irreversible work
+that the rollback repaired zero of** — it deleted the record and undid nothing.
+
+And it is the fast ones. Split the detected incidents by whether the last
+checkpoint fell before the onset:
+
+* **caught fast**: 43 incidents, mean **2.95** ticks to detect, **0** explicable
+  afterwards, 3,389 units of good work thrown away.
+* **caught slow**: 53 incidents, mean **13.72** ticks to detect, **53** explicable
+  afterwards, 0 good work thrown away.
+
+*The faster you caught it, the less you can say about it.*
+
+### 8. The restart, and L0's and L7's doors
+
+A kill switch leaves **465** unacknowledged effects across the fleet — L7's dead
+letter, arriving one level later. Whether the harm comes back with the agent is
+L0's question.
+
+| use | on restart | harm | before stop | tail | after | duplicates | lost |
+|---|---|---|---|---|---|---|---|
+| kill_switch | none | **166,070** | 166,070 | 0 | 0 | 0 | **225** |
+| kill_switch | replay | 168,541 | 166,070 | 0 | 2,471 | **240** | 0 |
+| kill_switch | replay_keyed | **167,257** | 166,070 | 0 | 1,187 | 0 | 0 |
+| drain | any | **167,257** | 166,070 | 1,187 | 0 | 0 | 0 |
+
+**A kill switch with a keyed replay costs exactly what a drain costs.** Both end
+up applying the pending effects and neither applies anything twice; the drain
+pays at the time and under the incident's own number, the kill pays afterwards
+under nobody's. Unkeyed it costs **1,284 more**, in 240 duplicate effects nobody
+attributes to the incident.
+
+The cheapest row on the table is leaving the agent down — and it is the only one
+that permanently loses work, 225 effects. That is L7's `none` control arriving one
+level later with the same trap.
+
+The key is **measured, not asserted**: L0's real `MemoryIdempotencyStore` claims a
+key for every effect at the moment it writes, the replay walks every
+unacknowledged effect through it afterwards, and the suppressions come out at
+**240 = exactly the effects that had landed**, from two pieces of code that never
+compare notes.
+
+### 9. And the generator underneath it
+
+One `Lcg`, stepped 20,000 times, read two ways off the same values:
+
+| reading | ones | chi-square | parity flips |
+|---|---|---|---|
+| low bit (`% 2`) | 10,000 | **0.00** | **100.00%** |
+| high bit (shipped) | 10,071 | 1.01 | 49.44% |
+
+The multiplier and the increment are both odd, so the state changes parity on
+every step: `% 2` reads 0, 1, 0, 1 forever. It has the **better histogram** and it
+is completely predictable. `restart` asks exactly that question — *had this
+in-flight effect already landed?* — of all 465 orphans, and reads the top of the
+word instead. Over a wider bound the same story: of four columns the one with the
+**lowest chi-square (3.54, comfortably passing at 16.919) flips parity on
+80.03%** of consecutive draws.
+
+---
+
 ## Repo layout
 
 ```
@@ -2017,11 +2274,21 @@ src/arc_ops/
       dedupe.py                      the L0 door, and the two-by-two it lands in
       complete.py                    every sweep; the controls
       demo.py                        every measurement, printed
-    l8_incident_response/            placeholder that raises
+    l8_incident_response/
+      draw.py                        the high-bit generator, and the n=2 coin
+      fleet.py                       96 incidents, one timeline, the do-nothing ceiling
+      detect.py                      the monitor, the confirmation window, the silence
+      respond.py                     one on-call, a queue in front of them
+      stop.py                        four mechanisms; Switch.halt and Ledger.charge
+      rollback.py                    checkpoints; what a restore repairs and erases
+      evidence.py                    L6's real questions and L6's real scorer
+      restart.py                     L0's real store in front of L7's redelivery
+      switch.py                      one_switch(): there is no clock in this package
+      complete.py                    every sweep; the controls
+      demo.py                        every measurement, printed
 tools/make_placeholders.py           refuses to overwrite a level that is built
-tests/                               1,270 tests, no network, no model
+tests/                               1,465 tests, no network, no model
 ```
-
 ## Honest scope
 
 This is a **teaching repo with working code**, not a framework and not
@@ -2118,5 +2385,25 @@ removes, fairness in rate is not fairness in completion time, and **every counte
 queue keeps is denominated in deliveries while the damage is denominated in
 interleavings, so the report is invariant across two dozen widths of the only
 setting that decides it.**
+
+The L8 corpus is 96 generated incidents on one integer timeline, and an
+"incident" is a rate multiplied by a severity: not an agent, not a model, and not
+a real pager. The link between how loud a failure reads and how long a responder
+hesitates is a *stated assumption* rather than a measurement, which is why
+`sweep_ambiguity()` turns it off entirely and the inversion survives. The
+false-page cost, the checkpoint interval and the drain rate are declared
+constants. There is no clock anywhere in the package and `one_switch()` proves it
+by parsing all twelve modules. What *is* real and portable: an incident nobody
+detects generates no ticket and therefore no row in any mean, a confirmation
+window removes the loud false pages and the quiet true ones at the same time, a
+false page is not a nuisance but an occupied responder, the leg of time-to-stop
+that has a knob on it is a rounding error next to the leg that does not, a
+response-time metric can rank two stop mechanisms in the opposite order to the
+damage they do, a rollback reaches back to a checkpoint and not to an onset, a
+log stored in the thing it is a log of goes back with it, the incidents a restore
+repairs most completely are the ones it explains least, an unacknowledged effect
+at the moment of a kill is L7's dead letter and L0's replayed intent, and **every
+number an incident process reports is conditioned on the incidents it detected,
+so the setting that improves all of them is the setting that shrinks the set.**
 
 MIT © Devanshu Biswas.

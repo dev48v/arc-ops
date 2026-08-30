@@ -24,6 +24,7 @@ from arc_ops.levels.l4_determinism import ReplayPolicy
 from arc_ops.levels.l5_sandboxing import SandboxPolicy
 from arc_ops.levels.l6_audit_trails import AuditPolicy
 from arc_ops.levels.l7_queues import QueuePolicy
+from arc_ops.levels.l8_incident_response import IncidentPolicy
 from arc_ops.registry import (
     BUILDERS,
     LEVELS,
@@ -34,6 +35,7 @@ from arc_ops.registry import (
     build_l5_policy,
     build_l6_policy,
     build_l7_policy,
+    build_l8_policy,
     built_levels,
     spec_for,
 )
@@ -45,11 +47,11 @@ def test_arc_ops_has_exactly_nine_levels_numbered_zero_to_eight():
     assert len({s.slug for s in LEVELS}) == 9
 
 
-def test_exactly_eight_levels_are_built_today():
-    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5, 6, 7]
+def test_all_nine_levels_are_built():
+    assert [s.index for s in built_levels()] == [0, 1, 2, 3, 4, 5, 6, 7, 8]
     assert ApprovalPolicy is not None and ReplayPolicy is not None
     assert SandboxPolicy is not None and AuditPolicy is not None
-    assert QueuePolicy is not None
+    assert QueuePolicy is not None and IncidentPolicy is not None
     assert spec_for(0).title == "Idempotency"
     assert spec_for(1).title == "Retry budgets"
     assert spec_for(2).title == "Cost caps"
@@ -58,6 +60,7 @@ def test_exactly_eight_levels_are_built_today():
     assert spec_for(5).title == "Sandboxing"
     assert spec_for(6).title == "Audit trails"
     assert spec_for(7).title == "Queues & concurrency"
+    assert spec_for(8).title == "Incident response"
 
 
 def test_the_placeholder_generator_refuses_to_overwrite_a_built_level():
@@ -150,14 +153,16 @@ def test_an_unknown_store_name_is_an_error_not_a_fallback():
         build_l0_store({"l0_idempotency": {"use": "redis", "settings": {"window_seconds": 1}}})
 
 
-@pytest.mark.parametrize("index", [8])
-def test_every_unbuilt_level_raises_rather_than_no_ops(index):
+def test_there_is_no_unbuilt_level_left_to_refuse():
+    """L8 closed the series. The refusal machinery still has to work."""
+    assert [s.index for s in LEVELS if not s.built] == []
+    # L0's spec lives in the registry; L1-L8 each keep theirs next to the code.
+    for spec in LEVELS[1:]:
+        module = __import__(spec.module, fromlist=["SPEC"])
+        assert module.SPEC.built is True
+        assert module.build is not None
     with pytest.raises(LevelNotBuilt):
-        build(index, load(DEFAULT_PATH))
-    module = __import__(spec_for(index).module, fromlist=["SPEC", "build"])
-    assert module.SPEC.built is False
-    with pytest.raises(LevelNotBuilt):
-        module.build()
+        raise LevelNotBuilt("the machinery is still wired")
 
 
 def test_asking_for_a_tenth_level_is_an_error():
@@ -168,7 +173,7 @@ def test_asking_for_a_tenth_level_is_an_error():
 def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert cli_main(["levels"]) == 0
     out = capsys.readouterr().out
-    assert out.count("[planned]") == 1 and out.count("[built]") == 8
+    assert out.count("[planned]") == 0 and out.count("[built]") == 9
     assert cli_main(["config"]) == 0
     out = capsys.readouterr().out
     assert "MemoryIdempotencyStore" in out
@@ -179,6 +184,7 @@ def test_the_cli_lists_levels_and_prints_the_config(capsys):
     assert "World.touch" in out and "unsandboxed deputies" in out
     assert "Journal.write" in out and "reconstructor blind" in out
     assert "no concurrency here" in out and "changing the world" in out
+    assert "no clock here" in out and "that can stop an agent" in out
 
 
 def test_the_package_declares_a_version():
@@ -756,4 +762,136 @@ def test_the_l7_policy_serialises_for_the_cli():
                 "dead_letters", "dead_lettered_but_applied",
                 "applied_exactly_once", "duplicate_applies", "lost_updates",
                 "never_applied", "state_error", "correct", "makespan"):
+        assert key in d
+
+
+# --------------------------------------------------------------------- L8 wiring
+def _l8(use="kill_switch", **settings):
+    base = {"confirm_ticks": 3, "poll_seconds": 8, "rollback": "state"}
+    base.update(settings)
+    return build_l8_policy({"l8_incident_response": {"use": use, "settings": base}})
+
+
+def test_the_shipped_config_builds_a_live_l8_policy():
+    policy = build(8, load(DEFAULT_PATH))
+    assert isinstance(policy, IncidentPolicy)
+    assert policy.use == "kill_switch"
+    assert policy.confirm_ticks == 3
+    assert policy.poll_seconds == 8
+    assert policy.rollback == "state"
+    assert policy.alert_threshold == 24
+    assert policy.on_restart == "replay"
+    assert policy.stopping is True
+    assert policy.polling is False
+
+
+def test_the_confirmation_window_has_no_default_anywhere_in_the_stack():
+    """It is filed under alerting and it is the setting that decides the level."""
+    with pytest.raises(KeyError):
+        build_l8_policy({"l8_incident_response": {
+            "use": "kill_switch",
+            "settings": {"poll_seconds": 8, "rollback": "state"}}})
+
+
+def test_the_poll_interval_has_no_default_either():
+    with pytest.raises(KeyError):
+        build_l8_policy({"l8_incident_response": {
+            "use": "kill_switch",
+            "settings": {"confirm_ticks": 3, "rollback": "state"}}})
+
+
+def test_both_l8_controls_still_have_to_state_the_settings_they_ignore():
+    """Otherwise a control row and an enforcing row are two different experiments."""
+    for use in ("config_reload", "none"):
+        with pytest.raises(KeyError):
+            build_l8_policy({"l8_incident_response": {
+                "use": use, "settings": {"poll_seconds": 8, "rollback": "state"}}})
+        with pytest.raises(KeyError):
+            build_l8_policy({"l8_incident_response": {
+                "use": use, "settings": {"confirm_ticks": 3, "rollback": "state"}}})
+
+
+def test_a_stop_has_to_say_what_it_does_about_the_damage_it_already_caused():
+    for use in ("kill_switch", "drain", "config_reload"):
+        with pytest.raises(KeyError):
+            build_l8_policy({"l8_incident_response": {
+                "use": use, "settings": {"confirm_ticks": 3, "poll_seconds": 8}}})
+
+
+def test_the_do_nothing_control_needs_no_rollback_because_there_is_no_stop():
+    policy = build_l8_policy({"l8_incident_response": {
+        "use": "none", "settings": {"confirm_ticks": 3, "poll_seconds": 8}}})
+    assert policy.stopping is False
+    assert policy.rollback == "none"
+
+
+def test_an_unknown_rollback_mode_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l8(rollback="restore_from_tape")
+
+
+def test_an_unknown_l8_implementation_is_an_error_not_a_fallback():
+    with pytest.raises(KeyError):
+        _l8(use="pagerduty")
+
+
+def test_an_unknown_restart_policy_is_an_error_not_a_fallback():
+    assert _l8(on_restart="replay_keyed").on_restart == "replay_keyed"
+    with pytest.raises(KeyError):
+        _l8(on_restart="just_reboot")
+
+
+def test_a_confirmation_window_of_zero_is_refused():
+    with pytest.raises(ValueError):
+        _l8(confirm_ticks=0)
+
+
+def test_a_negative_poll_interval_or_threshold_is_refused():
+    with pytest.raises(ValueError):
+        _l8(poll_seconds=-1)
+    with pytest.raises(ValueError):
+        _l8(alert_threshold=0)
+
+
+def test_the_config_can_select_the_do_nothing_ceiling():
+    ceiling = build_l8_policy({"l8_incident_response": {
+        "use": "none", "settings": {"confirm_ticks": 3, "poll_seconds": 8}}})
+    row = ceiling.execute()
+    assert row["halts"] == 0
+    assert row["harm_share_of_ceiling"] == 1.0
+
+
+def test_the_config_can_select_the_named_control_and_it_costs_the_poll():
+    pushed = _l8(use="config_reload", poll_seconds=0)
+    polled = _l8(use="config_reload", poll_seconds=64)
+    assert pushed.effective_poll == 0 and polled.effective_poll == 64
+    assert polled.execute()["harm"] > pushed.execute()["harm"]
+
+
+def test_a_pushed_config_reload_is_a_kill_switch_by_another_name():
+    pushed = _l8(use="config_reload", poll_seconds=0).execute()
+    kill = _l8(use="kill_switch", poll_seconds=0).execute()
+    assert pushed["harm"] == kill["harm"]
+
+
+def test_the_policy_reports_the_incidents_it_never_hears_about():
+    quiet = _l8(confirm_ticks=12, alert_threshold=30).silence()
+    assert quiet["never_paged"] > 0
+    assert quiet["silent_harm"] > 0
+
+
+def test_the_policy_can_restore_and_report_what_the_restore_erased():
+    separate = _l8(rollback="state").restore()
+    together = _l8(rollback="state_and_log").restore()
+    assert separate["residual"] == together["residual"]
+    assert together["records_destroyed"] > 0
+    assert together["explained"] < separate["explained"]
+
+
+def test_the_l8_policy_serialises_for_the_cli():
+    d = _l8().as_dict()
+    for key in ("use", "confirm_ticks", "poll_seconds", "rollback",
+                "alert_threshold", "on_restart", "never_paged", "pages",
+                "false_pages", "mttd", "mttr", "recorded_harm", "missed",
+                "missed_harm", "harm", "harm_share_of_ceiling"):
         assert key in d

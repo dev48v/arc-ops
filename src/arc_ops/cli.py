@@ -22,6 +22,8 @@ from .levels.l6_audit_trails.demo import main as l6_demo
 from .levels.l6_audit_trails.recorder import one_record
 from .levels.l7_queues.demo import main as l7_demo
 from .levels.l7_queues.locks import one_lease
+from .levels.l8_incident_response.demo import main as l8_demo
+from .levels.l8_incident_response.switch import one_switch
 from .registry import LEVELS, build
 
 
@@ -50,6 +52,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     sub.add_parser("l5", help="run every L5 measurement")
     sub.add_parser("l6", help="run every L6 measurement")
     sub.add_parser("l7", help="run every L7 measurement")
+    sub.add_parser("l8", help="run every L8 measurement")
 
     args = parser.parse_args(argv)
     if args.command == "levels":
@@ -123,6 +126,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                  len(gate["write_call_sites"]), ", ".join(gate["write_functions"]),
                  len(gate["forbidden_imports"]), len(gate["unsorted_iterations"]),
                  gate["there_is_no_concurrency_here"]))
+        siren = build(8, cfg)
+        print("l8 policy -> %s" % siren.as_dict())
+        switch = one_switch()
+        print("l8 confirm window %d at threshold %d never hears %d incident(s) "
+              "worth %d; %d modules parsed, %d call site(s) that can stop an "
+              "agent in %s, %d call site(s) that record harm in %s, %d forbidden "
+              "imports, %d unsorted iterations, there is no clock here: %s"
+              % (siren.confirm_ticks, siren.alert_threshold,
+                 siren.silence()["never_paged"], siren.silence()["silent_harm"],
+                 switch["modules"], len(switch["switch_call_sites"]),
+                 ", ".join(switch["switch_functions"]),
+                 len(switch["ledger_call_sites"]),
+                 ", ".join(switch["ledger_functions"]),
+                 len(switch["forbidden_imports"]),
+                 len(switch["unsorted_iterations"]),
+                 switch["there_is_no_clock_here"]))
         return 0
     if args.command == "l0":
         return l0_demo()
@@ -140,6 +159,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return l6_demo()
     if args.command == "l7":
         return l7_demo()
+    if args.command == "l8":
+        return l8_demo()
     parser.print_help()
     return 1
 

@@ -1,10 +1,9 @@
 # Arc Ops -- one line per level says which implementation is wired.
 #
-# Nine levels. L0-L3 are built; L4-L8 are declared here on purpose so the shape of
-# the finished thing is visible from day one, and so `arc-ops levels` can list
-# them. Selecting an unbuilt level raises LevelNotBuilt rather than quietly
-# doing nothing -- silence is the failure mode this whole series exists to
-# remove.
+# Nine levels, and as of L8 all nine are built. Selecting a level that is not
+# raises LevelNotBuilt rather than quietly doing nothing -- silence is the
+# failure mode this whole series exists to remove, and the shape of the finished
+# thing was visible in this file from day one.
 
 # ---------------------------------------------------------------------------
 # L0 -- Idempotency          BUILT
@@ -411,11 +410,62 @@ l7_queues:
     on_conflict: block
 
 # ---------------------------------------------------------------------------
-# L8 -- Incident response    PLANNED
-#   kill_switch (default) | drain | none
+# L8 -- Incident response    BUILT
+#   kill_switch (default) | drain | config_reload | none
+#
+# `none` is the do-nothing ceiling: no stop at all, 341,599 harm over the 96
+# incidents, and the number every other row on the level is a fraction of.
+# `config_reload` is THE control named in the spec -- a stop the agent notices
+# the next time it re-reads its configuration -- and it is byte-identical to
+# the kill switch when the signal is pushed (poll_seconds: 0).
 # ---------------------------------------------------------------------------
 l8_incident_response:
   use: kill_switch
   settings:
-    poll_seconds: 2
-    flag_path: .arc_ops/STOP
+    # No default anywhere in the stack. How many consecutive ticks the alert
+    # condition must hold before anybody is paged. It is filed under alerting,
+    # it is the standard fix for a flapping page, and it is the setting that
+    # decides this level.
+    #
+    # 🔴 From its harm-minimising value of 5 to 12 the fleet's harm goes
+    # 136,570 -> 225,002 (1.65x) while the MTTR goes 60.89 -> 23.44 (2.60x
+    # BETTER), the share resolved inside the SLO goes 0.3298 -> 0.9355, and the
+    # harm the postmortems add up goes 132,811 -> 117,100 -- the opposite
+    # direction to the harm. Six of the nine self-reported columns improve, two
+    # are already perfect, and the only one that worsens is MTTD. The incidents
+    # that stop paging stop being incidents: 2 -> 34 of them, carrying 107,902
+    # that appears in no mean anybody publishes.
+    #
+    # 🔴 The value that is right here is 5, and 5 is the length of a blip in the
+    # monitored signal. It is a property of your noise, not of your response.
+    confirm_ticks: 3
+    # No default either. How long a stop signal waits to be noticed, in ticks.
+    # Required even by the mechanisms that ignore it, for L7's reason: a control
+    # row and an enforcing row have to be the same experiment.
+    #
+    # 🔴 It is the knob everybody has and it is 4.81% of the harm at 8 and
+    # 36.15% at 128 -- against a time-to-stop whose largest leg (63.21%) is a
+    # responder who was already looking at something else. The leg the phrase
+    # "time to stop" names is 0.96% of the number.
+    poll_seconds: 8
+    # Required whenever there is a stop to follow. none | state | state_and_log.
+    # 🔴 `state` and `state_and_log` repair EXACTLY the same damage (residual
+    # 79,102 either way) and `state_and_log` destroys 9,101 records doing it,
+    # taking 387 of L6's 864 review questions with them. Of 96 detected
+    # incidents, 43 get a restore that reaches back past the onset and NOT ONE
+    # of those 43 is afterwards explicable -- the records that describe an
+    # incident are written inside the window a complete restore reverts.
+    rollback: state
+    # An ordinary setting with a stated reference value. Where the monitor's
+    # alert line sits, against a noise ceiling of 26.
+    # 🔴 It does the same thing on its own axis: from its best value to its
+    # quietest the harm DOUBLES (2.00x) and the MTTR is 2.01x better.
+    alert_threshold: 24
+    # none | replay | replay_keyed. What happens to the effects the kill switch
+    # left unacknowledged when the agent comes back.
+    # 🔴 A keyed replay costs EXACTLY what a drain costs (167,257). Unkeyed it
+    # costs 1,284 more in 240 duplicate effects nobody attributes to the
+    # incident. Leaving the agent down is the cheapest row on the table and the
+    # only one that permanently loses work -- 225 effects -- which is L7's
+    # control arriving one level later.
+    on_restart: replay
